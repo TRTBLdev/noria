@@ -9,7 +9,7 @@ const tags = [{ id: 8, name: 'Servicios bancarios', kind: 'EXPENSE' }];
 
 it('renders the switch, category and total when an instrument fee applies', () => {
   const props = { id: 'fee', currency: 'VES', amount: 100, currencies: [], tariff: { feePercentage: 2 }, tags, onChange() {} };
-  const settings = selectedFeeConfig({ automatic: true, manual: '3' }, 8, tags);
+  const settings = selectedFeeConfig({ automatic: true, manual: '3' }, null, tags);
   const active = renderToStaticMarkup(<OperationFeeFields {...props} value={settings} />);
   expect(active).toMatch(/id="fee-automatic"[^>]*aria-pressed="true"/);
   expect(active).toContain('Categoría de la comisión');

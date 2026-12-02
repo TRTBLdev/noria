@@ -62,6 +62,7 @@ export default function TransactionsSection({
   const [customEnd, setCustomEnd] = useState('');
   const [filterAccount, setFilterAccount] = useState('ALL');
   const [filterPillar, setFilterPillar] = useState('ALL');
+  const [filterCategory, setFilterCategory] = useState('ALL');
   const [filterType, setFilterType] = useState('ALL');
   const [sortBy, setSortBy] = useState('DATE_DESC');
   
@@ -98,6 +99,7 @@ export default function TransactionsSection({
   const [applyingEditMode, setApplyingEditMode] = useState(false);
   const [expandedReceipts, setExpandedReceipts] = useState(() => new Set());
   const [expandedTransfers, setExpandedTransfers] = useState(() => new Set());
+  const [expandedExpenseFees, setExpandedExpenseFees] = useState(() => new Set());
   const [splittingTx, setSplittingTx] = useState(null);
   const [splitParts, setSplitParts] = useState([]);
   const [splitError, setSplitError] = useState('');
@@ -153,9 +155,12 @@ export default function TransactionsSection({
     .replace(/\./g, '')
     .toUpperCase();
 
+  const query = search.trim().toLowerCase();
   const filteredTransactions = transactions.filter(t => {
-    const text = (t.description || '').toLowerCase();
-    if (search && !text.includes(search.toLowerCase())) return false;
+    const category = getTransactionTag({ ...t, ...(t.personalExpenseRemainder || {}) });
+    if (query && !t.description?.toLowerCase().includes(query)
+      && !((t.isOperationFee || t.isTransferFee) && category?.name?.toLowerCase().includes(query))) return false;
+    if (filterCategory !== 'ALL' && String(category?.id) !== filterCategory) return false;
 
     if (filterAccount !== 'ALL') {
       if (t.transferId) {
@@ -301,7 +306,7 @@ export default function TransactionsSection({
     });
   };
 
-  const renderRow = (t, { isInsideReceipt = false } = {}) => {
+  const renderRow = (t, { isInsideReceipt = false, fee } = {}) => {
     const isAdjustment = t.type === 'BALANCE_ADJUSTMENT';
     const isIncome = t.type === 'IN' || t.type === 'TRANSFER_IN' || (isAdjustment && t.adjustmentAmount > 0);
     const isTransfer = t.type.startsWith('TRANSFER_');
@@ -321,6 +326,7 @@ export default function TransactionsSection({
     const hasActions = Object.values(actions).some(Boolean);
     const actionMenuKey = `transaction-${t.id}`;
     const isActionMenuOpen = openActionMenu === actionMenuKey;
+    const feeExpanded = expandedExpenseFees.has(t.id);
 
     const tp = t.thirdPartyId ? thirdParties.find(item => item.id === t.thirdPartyId) : null;
     let displayName = '';
@@ -384,7 +390,8 @@ export default function TransactionsSection({
                 const feeDisplay = t.fee > 0
                   ? ` · Comisión: ${amountSign}${formatTransactionAmount(t.fee, t.currency)}`
                   : '';
-                return accountDisplay + feeDisplay;
+                const linkedFeeDisplay = fee ? ` · Comisión ${formatTransactionAmount(fee.amount, fee.currency)}` : '';
+                return accountDisplay + feeDisplay + linkedFeeDisplay;
               })()}
             </p>
           )}
@@ -459,6 +466,19 @@ export default function TransactionsSection({
           <p className="text-[9px] text-noria-muted font-mono uppercase">{t.currency}</p>
         </div>
 
+        {fee && (
+          <button type="button" aria-label={feeExpanded ? 'Ocultar comisión bancaria' : 'Ver comisión bancaria'}
+            aria-expanded={feeExpanded} aria-controls={`history-expense-fee-${t.id}`}
+            className="flex h-8 w-8 shrink-0 items-center justify-center text-noria-muted hover:text-noria-text focus-visible:ring-2 focus-visible:ring-[#647C78]"
+            onClick={() => setExpandedExpenseFees(current => {
+              const next = new Set(current);
+              if (next.has(t.id)) next.delete(t.id);
+              else next.add(t.id);
+              return next;
+            })}>
+            {feeExpanded ? <ChevronUp size={14} aria-hidden="true" /> : <ChevronDown size={14} aria-hidden="true" />}
+          </button>
+        )}
         {hasActions && (
           <div className="relative flex-shrink-0" data-history-action-menu>
             <button
@@ -774,9 +794,22 @@ export default function TransactionsSection({
   const collapseReceiptItems = items => {
     const seenReceipts = new Set();
     const seenTransfers = new Set();
+    const expenseIds = new Set(items.filter(tx => tx.type === 'OUT' && !tx.isOperationFee && !tx.receiptId && !tx.transferId).map(tx => tx.id));
+    const feesByParent = new Map(items.filter(tx => tx.isOperationFee && !tx.receiptId && !tx.transferId && expenseIds.has(tx.feeParentTransactionId))
+      .map(tx => [tx.feeParentTransactionId, tx]));
+    const matchingGroupIds = new Set(items.filter(tx => !tx.isOperationFee && !tx.isTransferFee)
+      .map(tx => tx.receiptId || tx.transferId));
     const result = [];
     for (const transaction of items) {
-      if (filterType === 'OUT' && (transaction.isOperationFee || transaction.isTransferFee)) {
+      if (feesByParent.get(transaction.feeParentTransactionId) === transaction) continue;
+      const expenseFee = feesByParent.get(transaction.id);
+      if (expenseFee) {
+        result.push({ type: 'EXPENSE_WITH_FEE', transaction, fee: expenseFee });
+        continue;
+      }
+      if ((filterType === 'OUT' || filterCategory !== 'ALL' || query)
+        && (transaction.isOperationFee || transaction.isTransferFee)
+        && !matchingGroupIds.has(transaction.receiptId || transaction.transferId)) {
         result.push({ type: 'TRANSACTION', transaction });
         continue;
       }
@@ -815,8 +848,9 @@ export default function TransactionsSection({
             type="text"
             value={search}
             onChange={e => setSearch(e.target.value)}
-            placeholder="Buscar por descripción..."
-            className="w-full bg-transparent border-0 border-b border-[#1A1A1A] pl-0 pr-6 py-2.5 text-[13px] font-mono text-noria-text placeholder:text-noria-muted/60 focus:outline-none focus:border-[#647C78]"
+            aria-label="Buscar transacciones"
+            placeholder="Buscar transacciones…"
+            className="w-full bg-transparent border-0 border-b border-[#1A1A1A] pl-0 pr-6 py-2.5 text-[13px] font-mono text-noria-text placeholder:text-noria-muted/60 focus-visible:ring-2 focus-visible:ring-[#647C78]"
           />
         </div>
 
@@ -865,8 +899,9 @@ export default function TransactionsSection({
 
         <div className="grid grid-cols-2 gap-x-4 gap-y-4 text-[11px]">
           <div>
-            <label className="muji-header block mb-1">Cuenta</label>
+            <label htmlFor="history-account-filter" className="muji-header block mb-1">Cuenta</label>
             <select
+              id="history-account-filter"
               value={filterAccount}
               onChange={e => setFilterAccount(e.target.value)}
               className="w-full bg-transparent border-0 border-b border-[#1A1A1A]/40 py-1.5 text-[11px] font-mono text-noria-text focus:outline-none focus:border-[#647C78]"
@@ -917,6 +952,17 @@ export default function TransactionsSection({
           </div>
 
           <div>
+            <label htmlFor="history-category-filter" className="muji-header block mb-1">Categoría</label>
+            <select id="history-category-filter" value={filterCategory} onChange={e => setFilterCategory(e.target.value)}
+              className="w-full bg-transparent border-0 border-b border-[#1A1A1A]/40 py-1.5 text-[11px] font-mono text-noria-text focus-visible:ring-2 focus-visible:ring-[#647C78]">
+              <option value="ALL">Todas</option>
+              {tags.filter(tag => (tag.kind || 'EXPENSE') === 'EXPENSE').map(tag => (
+                <option key={tag.id} value={tag.id}>{tag.name}</option>
+              ))}
+            </select>
+          </div>
+
+          <div>
             <label className="muji-header block mb-1">Ordenar por</label>
             <select
               value={sortBy}
@@ -952,6 +998,15 @@ export default function TransactionsSection({
                   {collapseReceiptItems(items).map(item => {
                     if (item.type === 'RECEIPT') return renderReceiptGroup(item.receiptId);
                     if (item.type === 'TRANSFER_GROUP') return renderTransferGroup(item);
+                    if (item.type === 'EXPENSE_WITH_FEE') return (
+                      <div key={item.transaction.id}>
+                        {renderRow(item.transaction, { fee: item.fee })}
+                        <div id={`history-expense-fee-${item.transaction.id}`} hidden={!expandedExpenseFees.has(item.transaction.id)}
+                          className="ml-4 border-l border-[#1A1A1A]/15 pl-3">
+                          {expandedExpenseFees.has(item.transaction.id) && renderRow(item.fee, { isInsideReceipt: true })}
+                        </div>
+                      </div>
+                    );
                     return renderRow(item.transaction);
                   })}
                 </div>
