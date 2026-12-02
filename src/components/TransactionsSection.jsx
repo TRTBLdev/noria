@@ -27,7 +27,7 @@ export function getTransactionActionAvailability(transaction, applicationsInput)
   const thirdPartyPaid = transaction.paymentOrigin === 'THIRD_PARTY';
   const hasAnyApp = apps.length > 0;
   const hasLegacy = apps.some(item => item.isLegacy);
-  const hasEditableDebtApps = type === 'OUT' && hasAnyApp && !hasLegacy && apps.every(item => item.targetType === 'DEBT');
+  const hasEditableDebtApps = type === 'OUT' && hasAnyApp && !hasLegacy && apps.every(item => item.targetType === 'DEBT' && !item.isExpenseOrigin);
 
   return {
     edit: !isTransfer && !isAdjustment && !transaction.receiptId && !hasAnyApp,
@@ -299,7 +299,7 @@ export default function TransactionsSection({
     const accountName = t.paymentOrigin === 'THIRD_PARTY'
       ? (t.isPayerShare ? 'Parte de quien pagó' : 'Pagado por ' + (payerName || 'un tercero'))
       : getAccountName(t.accountId);
-    const category = getTransactionTag(t);
+    const category = getTransactionTag({ ...t, ...(t.personalExpenseRemainder || {}) });
     const source = t.incomeSourceId ? incomeSources.find(item => item.id === t.incomeSourceId) : null;
     const amountSign = isIncome ? '+' : '-';
     const amountColor = isAdjustment ? '#647C78' : isTransfer ? '#1A1A1A' : isIncome ? '#4F8F58' : '#1A1A1A';
@@ -360,7 +360,7 @@ export default function TransactionsSection({
                     : rowApplications[0].kind === 'DEBT_ORIGIN' ? 'Por cobrar' : 'Deuda')}
               </span>
             )}
-            <PillarTag pillar={t.pillar} size="xs" />
+            <PillarTag pillar={t.personalExpenseRemainder?.pillar ?? t.pillar} size="xs" />
             <CategoryTag name={category?.name} size="xs" />
           </div>
           {!isInsideReceipt && (
@@ -380,6 +380,11 @@ export default function TransactionsSection({
           )}
           {beneficiary && (
             <p className="mt-0.5 text-[9px] text-noria-muted font-mono truncate">Por cuenta de {beneficiary.name}</p>
+          )}
+          {t.personalExpenseRemainder && (
+            <p className="mt-0.5 text-[10px] font-mono text-noria-muted">
+              Parte propia · <CurrencyAmount amount={t.personalExpenseRemainder.amount} currencyCode={t.currency} />
+            </p>
           )}
           {rowApplications.length > 0 && (
             <div className="mt-1.5 space-y-1">

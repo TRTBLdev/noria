@@ -1,3 +1,4 @@
+import { isBudgetIncomeTransaction } from '../db/transactionApplications.js';
 import React, { useState, useEffect, useRef, useMemo } from 'react';
 import { useLiveQuery } from 'dexie-react-hooks';
 import { db } from '../db/db.js';
@@ -74,7 +75,7 @@ export default function HomeScreen() {
 
   const startOfMonth = new Date(); startOfMonth.setDate(1); startOfMonth.setHours(0, 0, 0, 0);
   const thisMonthIncomes = transactions.filter(t =>
-    new Date(t.date) >= startOfMonth && t.type === 'IN' && t.cashflowKind !== 'LOAN_PROCEEDS'
+    new Date(t.date) >= startOfMonth && isBudgetIncomeTransaction(t)
   );
 
   const activeAccounts = accounts.filter(a => !a.isArchived);

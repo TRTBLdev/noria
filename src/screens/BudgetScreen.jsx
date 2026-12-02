@@ -14,7 +14,7 @@ import { useNavigate } from 'react-router-dom';
 import { formatNumber, formatCurrency, formatAmountWithSymbol } from '../utils/format';
 import { consumeCurrencyLots, createCurrencyLot, stringifyLotConsumption } from '../db/currencyLots.js';
 import { addAnchorTemplateWithCurrentInstances, syncAnchorTemplateCurrentInstances } from '../db/anchorRecurrence.js';
-import { isPersonalExpenseTransaction } from '../db/transactionApplications.js';
+import { getPersonalExpensePortion, isBudgetIncomeTransaction } from '../db/transactionApplications.js';
 import { addSavingsContributionInTransaction, syncSavingsContributionPeriods } from '../db/savingsContributions.js';
 import { getCurrentGoalPeriod, syncSpendingGoalPeriods } from '../db/spendingGoals.js';
 import { Plus, Pencil, Archive, ArchiveRestore, Trash2, Check, ChevronDown, ChevronUp, MoreHorizontal } from 'lucide-react';
@@ -139,7 +139,7 @@ export default function BudgetScreen() {
   // Ingresos reales de este mes
   const thisMonthIncomes = transactions.filter(t => {
     const d = new Date(t.date);
-    return d >= startOfMonth && d <= endOfMonth && t.type === 'IN' && t.cashflowKind !== 'LOAN_PROCEEDS';
+    return d >= startOfMonth && d <= endOfMonth && isBudgetIncomeTransaction(t);
   });
   const totalIngresosMes = thisMonthIncomes.reduce((sum, t) => sum + transactionAmountInBase(t), 0);
 
@@ -902,8 +902,8 @@ export default function BudgetScreen() {
     return d >= startOfMonth && d <= endOfMonth;
   });
 
-  const totalExpensesThisMonth = thisMonthTransactions
-    .filter(isPersonalExpenseTransaction)
+  const personalExpenses = thisMonthTransactions.map(getPersonalExpensePortion).filter(Boolean);
+  const totalExpensesThisMonth = personalExpenses
     .reduce((sum, t) => sum + transactionAmountInBase(t), 0);
 
   const totalEjecutadoReal = totalExpensesThisMonth + paidAhorros;
@@ -921,12 +921,12 @@ export default function BudgetScreen() {
     return null;
   };
 
-  const spentNeeds = thisMonthTransactions
-    .filter(t => isPersonalExpenseTransaction(t) && getTransactionPillar(t) === 'NEED')
+  const spentNeeds = personalExpenses
+    .filter(t => getTransactionPillar(t) === 'NEED')
     .reduce((sum, t) => sum + transactionAmountInBase(t), 0);
 
-  const spentWants = thisMonthTransactions
-    .filter(t => isPersonalExpenseTransaction(t) && getTransactionPillar(t) === 'WANT')
+  const spentWants = personalExpenses
+    .filter(t => getTransactionPillar(t) === 'WANT')
     .reduce((sum, t) => sum + transactionAmountInBase(t), 0);
 
   const spentSavings = paidAhorros;

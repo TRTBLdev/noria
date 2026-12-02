@@ -382,6 +382,7 @@ export default function DebtsScreen() {
     try {
       await db.transaction('rw', [db.debts, db.anchors], async () => {
         const current = await db.debts.get(debtId);
+        if (current?.hasExpenseOrigins) throw new Error('Desvincula primero los gastos de esta deuda.');
         if (current?.generatedFromThirdPartyExpense) throw new Error('Elimina la deuda desde su gasto o ticket.');
         await db.anchors.filter(a => a.debtId === debtId).delete();
         await db.debts.delete(debtId);
@@ -502,7 +503,7 @@ export default function DebtsScreen() {
           </div>
 
           <div className="flex items-center gap-0.5 shrink-0 self-center">
-            {!debt.generatedFromThirdPartyExpense && <>
+            {!debt.generatedFromThirdPartyExpense && !debt.hasExpenseOrigins && <>
               <button
                 type="button"
                 onClick={(e) => { e.stopPropagation(); setEditingDebt(debt); }}
@@ -803,7 +804,7 @@ export default function DebtsScreen() {
                     onClick={() => setLinkingDebt(debt)}
                     className="py-2 text-[10px] font-[700] uppercase tracking-[0.1em] border border-[#1A1A1A]/40 hover:bg-noria-text/5 transition-colors focus:outline-none text-noria-text text-center truncate"
                   >
-                    Vincular existente
+                    {debt.type === 'COBRAR' ? 'Vincular ingreso existente' : 'Vincular existente'}
                   </button>
                   <button
                     type="button"

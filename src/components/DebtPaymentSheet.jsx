@@ -12,13 +12,9 @@ import {
 } from './FormSystem.jsx';
 import PaymentMethodSelector from './PaymentMethodSelector.jsx';
 import CurrencyAmount from './CurrencyAmount.jsx';
-import { consumeCurrencyLots, createCurrencyLot, stringifyLotConsumption } from '../db/currencyLots.js';
+import { getCurrencyDecimals } from '../utils/moneyAllocation.js';
 import { convertAmountToBase } from '../utils/currency.js';
-import {
-  addApplicationInTransaction,
-  APPLICATION_KINDS,
-  APPLICATION_TARGETS,
-} from '../db/transactionApplications.js';
+import { isOpenReceivable, registerDebtPayment } from '../db/transactionApplications.js';
 
 // Resolve accountId from a "acc-N" or "inst-N" value
 function getAccountIdFromMethod(val, instruments) {
@@ -39,7 +35,9 @@ export default function DebtPaymentSheet({
   isOpen,
   onClose,
   onSaved,
-  debt,
+  debt: presetDebt,
+  selectReceivable = false,
+  incomeDraft = null,
   defaultSettle = false,
   activeAccounts = [],
   institutions = [],
@@ -50,6 +48,20 @@ export default function DebtPaymentSheet({
   const lotCurrencyObj = useLiveQuery(() => db.app_config.get('lotCurrency'));
   const baseCurrency = baseCurrencyObj?.value || '';
   const lotCurrency = lotCurrencyObj?.value || '';
+  const [collectionPersonId, setCollectionPersonId] = useState('');
+  const [collectionDebtId, setCollectionDebtId] = useState('');
+  const collection = useLiveQuery(async () => {
+    if (!isOpen || !selectReceivable) return null;
+    const [receivables, people, anchors] = await Promise.all([
+      db.debts.where('type').equals('COBRAR').filter(isOpenReceivable).toArray(),
+      db.third_parties.toArray(),
+      db.anchors.toArray(),
+    ]);
+    return { receivables, people, anchors };
+  }, [isOpen, selectReceivable]);
+  const receivables = collection?.receivables || [];
+  const people = collection?.people || [];
+  const debt = presetDebt || receivables.find(item => String(item.id) === collectionDebtId);
   const [amount, setAmount] = useState('');
   const [paymentMethod, setPaymentMethod] = useState(''); // "acc-N" or "inst-N"
   const [date, setDate] = useState(new Date().toISOString().slice(0, 10));
@@ -63,8 +75,9 @@ export default function DebtPaymentSheet({
   const isCobrar = debt?.type === 'COBRAR';
 
   // Detect pending anchor (first PENDING sorted by installmentNumber)
-  const pendingAnchor = debt?.isRecurring && debt?.debtAnchors
-    ? [...debt.debtAnchors]
+  const debtAnchors = presetDebt?.debtAnchors ?? collection?.anchors.filter(anchor => anchor.debtId === debt?.id) ?? [];
+  const pendingAnchor = debt?.isRecurring
+    ? [...debtAnchors]
         .filter(a => a.status === 'PENDING')
         .sort((a, b) => (a.installmentNumber ?? 0) - (b.installmentNumber ?? 0))[0] ?? null
     : null;
@@ -75,23 +88,62 @@ export default function DebtPaymentSheet({
         : `Cuota ${pendingAnchor.installmentNumber}/${debt?.numberOfInstallments ?? '?'}`)
     : null;
 
+  useEffect(() => {
+    if (!isOpen) {
+      setCollectionPersonId('');
+      setCollectionDebtId('');
+    }
+  }, [isOpen]);
+
   // Reset on open
   useEffect(() => {
     if (!isOpen || !debt) return;
     const remaining = Math.max(0, (debt.totalAmount || debt.amount || 0) - (debt.paidAmount || 0));
     const prefilledAmount = pendingAnchor ? pendingAnchor.amount : (remaining > 0 ? remaining : 0);
-    setAmount(prefilledAmount > 0 ? prefilledAmount.toFixed(2) : '');
-    setPaymentMethod('');
-    setDate(new Date().toISOString().slice(0, 10));
-    setNote('');
-      setAltCurrencyAmount('');
-      setLotExchangeRate('');
+    const draftAccount = activeAccounts.find(account => String(account.id) === incomeDraft?.accountId);
+    const draftAmount = incomeDraft?.amount || '';
+    const draftIsSameCurrency = draftAccount?.currency === debt.currency;
+    setAmount(draftIsSameCurrency && draftAmount ? draftAmount : (prefilledAmount > 0 ? prefilledAmount.toFixed(getCurrencyDecimals(debt.currency, dbCurrencies)) : ''));
+    setPaymentMethod(draftAccount ? 'acc-' + draftAccount.id : '');
+    setDate(incomeDraft?.date || new Date().toISOString().slice(0, 10));
+    setNote(incomeDraft?.description || '');
+    setAltCurrencyAmount(draftAccount && !draftIsSameCurrency ? draftAmount : '');
+    setLotExchangeRate(incomeDraft?.lotExchangeRate || '');
     setSettleDebt(defaultSettle);
     setError('');
     setSaving(false);
   }, [isOpen, debt?.id, defaultSettle]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  if (!isOpen || !debt) return null;
+  if (!isOpen || (!debt && !selectReceivable)) return null;
+
+  const borrowerKey = item => people.some(person => person.id === item.thirdPartyId)
+    ? String(item.thirdPartyId) : 'UNASSIGNED';
+  const collectionPicker = selectReceivable && (
+    <>
+      <FormField label="Persona" htmlFor="collection-person">
+        <SelectInput id="collection-person" value={collectionPersonId} onChange={event => {
+          setCollectionPersonId(event.target.value);
+          setCollectionDebtId('');
+        }} required>
+          <option value="" disabled>Selecciona…</option>
+          {people.filter(person => receivables.some(item => item.thirdPartyId === person.id))
+            .map(person => <option key={person.id} value={person.id}>{person.name}</option>)}
+          {receivables.some(item => borrowerKey(item) === 'UNASSIGNED') && <option value="UNASSIGNED">Sin tercero</option>}
+        </SelectInput>
+      </FormField>
+      {collectionPersonId && (
+        <FormField label="Deuda por cobrar" htmlFor="collection-debt">
+          <SelectInput id="collection-debt" value={collectionDebtId} required onChange={event => setCollectionDebtId(event.target.value)}>
+            <option value="" disabled>Selecciona…</option>
+            {receivables.filter(item => borrowerKey(item) === collectionPersonId)
+              .map(item => <option key={item.id} value={item.id}>{item.description} · {item.currency}</option>)}
+          </SelectInput>
+        </FormField>
+      )}
+      {collection && receivables.length === 0 && <p className="text-[11px] text-noria-muted">No hay deudas abiertas por cobrar.</p>}
+    </>
+  );
+  if (!debt) return <FormSheet title="Registrar cobro" onClose={onClose}><div className="space-y-4">{collectionPicker}</div></FormSheet>;
 
   const remaining = Math.max(0, (debt.totalAmount || debt.amount || 0) - (debt.paidAmount || 0));
 
@@ -117,7 +169,7 @@ export default function DebtPaymentSheet({
     const parsedAmount = parseFloat(amount);
     if (isNaN(parsedAmount) || parsedAmount <= 0) { setError('El monto debe ser mayor a cero.'); return; }
     if (parsedAmount > remaining + 0.001) { setError(`El monto excede el saldo restante (${remaining.toFixed(2)} ${debt.currency}).`); return; }
-    if (!paymentMethod) {
+    if (!selectedAccount) {
       setError(isCobrar ? 'Selecciona la cuenta de depósito.' : 'Selecciona el medio de pago.');
       return;
     }
@@ -145,81 +197,12 @@ export default function DebtPaymentSheet({
 
     setSaving(true);
     try {
-      await db.transaction('rw', [db.debts, db.transactions, db.accounts, db.lots, db.anchors, db.transaction_applications], async () => {
-        const txDate = new Date(date + 'T12:00:00');
-        const txType = isCobrar ? 'IN' : 'OUT';
-
-        // 1. Transaction record
-        const txData = {
-          date: txDate,
-          type: txType,
-          amount: actualAmount,
-          currency: selectedAccount.currency,
-          accountId: selectedAccount.id,
-          instrumentId: instrumentId ?? null,
-          description: isCobrar
-            ? `Cobro${pendingAnchorLabel ? ` ${pendingAnchorLabel}` : ''}: ${debt.description}${note.trim() ? ` — ${note.trim()}` : ''}`
-            : `Pago${pendingAnchorLabel ? ` ${pendingAnchorLabel}` : ''}: ${debt.description}${note.trim() ? ` — ${note.trim()}` : ''}`,
-          debtId: debt.id,
-          ...(debt.generatedFromThirdPartyExpense ? { isThirdPartyExpenseReimbursement: true } : {}),
-          anchorId: pendingAnchor?.id ?? null,
-        };
-
-        const convertedAmount = convertAmountToBase(actualAmount, selectedAccount.currency, baseCurrency, [], dbCurrencies);
-        if (convertedAmount !== null) {
-          txData.baseAmount = convertedAmount;
-          txData.baseCurrency = baseCurrency;
-        }
-
-        if (selectedAccount.currency === lotCurrency) {
-          if (txType === 'OUT') {
-            const consumed = await consumeCurrencyLots(db, {
-              accountId: selectedAccount.id,
-              currency: lotCurrency,
-              amount: actualAmount,
-            });
-            txData.baseAmount = consumed.baseAmount;
-            txData.baseCurrency = consumed.baseCurrency;
-            txData.lotConsumption = stringifyLotConsumption(consumed.consumptions);
-          } else {
-            const debtBaseAmount = convertAmountToBase(parsedAmount, debt.currency, baseCurrency, [], dbCurrencies);
-            txData.baseAmount = debtBaseAmount ?? actualAmount / parseFloat(lotExchangeRate);
-            txData.baseCurrency = baseCurrency;
-          }
-        }
-
-        const transactionId = await db.transactions.add(txData);
-
-        if (selectedAccount.currency === lotCurrency && txType === 'IN') {
-          await createCurrencyLot(db, {
-            transactionId,
-            accountId: selectedAccount.id,
-            currency: lotCurrency,
-            amount: actualAmount,
-            costCurrency: baseCurrency,
-            costAmount: txData.baseAmount,
-            date: txDate,
-            sourceType: 'DEBT_PAYMENT',
-          });
-        }
-
-        // 2. Update account balance
-        const delta = txType === 'IN' ? actualAmount : -actualAmount;
-        await db.accounts.update(selectedAccount.id, {
-          balance: selectedAccount.balance + delta,
-        });
-
-        // 3. Vincular el movimiento; este servicio recalcula deuda y cuotas.
-        await addApplicationInTransaction(db, {
-          transaction: await db.transactions.get(transactionId),
-          targetType: APPLICATION_TARGETS.DEBT,
-          targetId: debt.id,
-          kind: APPLICATION_KINDS.DEBT_PAYMENT,
-          manualTargetAmount: isMultiCurrency ? parsedAmount : null,
-          note: note.trim() || null,
-          baseCurrency,
-          currencies: dbCurrencies,
-        });
+      const concept = (pendingAnchorLabel ? ' ' + pendingAnchorLabel : '') + ': ' + debt.description;
+      await registerDebtPayment(db, {
+        debtId: debt.id, accountId: selectedAccount.id, instrumentId,
+        debtAmount: parsedAmount, accountAmount: actualAmount, lotExchangeRate, date, note,
+        anchorId: pendingAnchor?.id ?? null,
+        description: (isCobrar ? 'Cobro' : 'Pago') + concept + (note.trim() ? ' — ' + note.trim() : ''),
       });
 
       onSaved?.();
@@ -232,12 +215,12 @@ export default function DebtPaymentSheet({
     }
   };
 
-  const sheetTitle = isCobrar ? 'Registrar Ingreso' : 'Registrar Gasto';
-  const selectorLabel = isCobrar ? 'Cuenta de depósito' : 'Medio de pago';
+  const sheetTitle = isCobrar ? 'Registrar cobro' : 'Registrar pago';
 
   return (
     <FormSheet title={sheetTitle} onClose={onClose}>
       <form onSubmit={handleSubmit} className="space-y-4" id="debt-payment-form">
+        {collectionPicker}
 
         {/* Debt summary */}
         <div className="border border-[rgba(26,26,26,0.16)] p-3 space-y-1">
@@ -276,7 +259,7 @@ export default function DebtPaymentSheet({
         <FormField label={`Monto (${debt.currency})`} htmlFor="payment-amount">
           <NumberInput
             id="payment-amount"
-            step="0.01"
+            step={1 / 10 ** getCurrencyDecimals(debt.currency, dbCurrencies)}
             inputMode="decimal"
             value={amount}
             onChange={e => setAmount(e.target.value)}
@@ -303,7 +286,7 @@ export default function DebtPaymentSheet({
             <FormField label={`Monto en ${selectedAccount.currency}`} htmlFor="payment-alt-amount">
               <NumberInput
                 id="payment-alt-amount"
-                step="0.01"
+                step={1 / 10 ** getCurrencyDecimals(selectedAccount.currency, dbCurrencies)}
                 inputMode="decimal"
                 value={altCurrencyAmount}
                 onChange={e => setAltCurrencyAmount(e.target.value)}
@@ -356,7 +339,7 @@ export default function DebtPaymentSheet({
               type="button"
               onClick={() => setSettleDebt(value => {
                 const next = !value;
-                if (next) setAmount(remaining.toFixed(2));
+                if (next) setAmount(remaining.toFixed(getCurrencyDecimals(debt.currency, dbCurrencies)));
                 return next;
               })}
               className="w-10 h-5 border border-[#1A1A1A] relative flex items-center focus:outline-none"

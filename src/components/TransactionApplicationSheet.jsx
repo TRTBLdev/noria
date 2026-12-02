@@ -5,9 +5,14 @@ import {
   APPLICATION_KINDS,
   APPLICATION_TARGETS,
   applyExistingTransaction,
+  applyExpenseReceivable,
+  isOpenReceivable,
+  isPersonalExpenseTransaction,
   applyTransactionToMultipleDebts,
 } from '../db/transactionApplications.js';
 import { buildMultiDebtDestination } from '../utils/debtAllocation.js';
+import { ThirdPartyPicker } from './ThirdPartyPaymentFields.jsx';
+import { getCurrencyDecimals, roundMoney } from '../utils/moneyAllocation.js';
 import CurrencyAmount from './CurrencyAmount.jsx';
 import MultiDebtAllocationPanel, { createEmptyMultiDebtState } from './MultiDebtAllocationPanel.jsx';
 import {
@@ -41,6 +46,12 @@ export default function TransactionApplicationSheet({
   const [transactionId, setTransactionId] = useState('');
   const [targetType, setTargetType] = useState('DEBT');
   const [targetId, setTargetId] = useState('');
+  const [outgoingAction, setOutgoingAction] = useState('RECEIVABLE');
+  const [receivablePerson, setReceivablePerson] = useState({ name: '', id: '' });
+  const [receivableChoice, setReceivableChoice] = useState('');
+  const [receivableDebtId, setReceivableDebtId] = useState('');
+  const [expenseShare, setExpenseShare] = useState(null);
+  const [receivableEquivalent, setReceivableEquivalent] = useState('');
   const [selectedThirdPartyId, setSelectedThirdPartyId] = useState('');
   const [multiDebtState, setMultiDebtState] = useState(createEmptyMultiDebtState);
   const [manualTargetAmount, setManualTargetAmount] = useState('');
@@ -49,6 +60,22 @@ export default function TransactionApplicationSheet({
 
   const selectedTransaction = fixedTransaction || transactions.find(transaction => String(transaction.id) === transactionId);
   const isOutgoingDebtMode = targetType === 'DEBT' && selectedTransaction?.type === 'OUT';
+  const canCreateReceivable = !presetTargetId && !editMode && isPersonalExpenseTransaction(selectedTransaction)
+    && selectedTransaction.accountId != null && selectedTransaction.paymentOrigin !== 'THIRD_PARTY';
+  const isExpenseOriginMode = isOutgoingDebtMode && canCreateReceivable && outgoingAction === 'RECEIVABLE';
+  const openReceivables = debts.filter(debt => debt.thirdPartyId === Number(receivablePerson.id) && isOpenReceivable(debt));
+  const accumulableReceivables = openReceivables.filter(debt => !debt.isRecurring && !anchors.some(anchor => anchor.debtId === debt.id));
+  const destinationReceivable = accumulableReceivables.find(debt => debt.id === Number(receivableDebtId));
+  const shareDecimals = getCurrencyDecimals(selectedTransaction?.currency, currencies);
+  const fullExpense = roundMoney(selectedTransaction?.amount ?? 0, shareDecimals);
+  const shareInput = expenseShare ?? (fullExpense > 0 ? String(fullExpense) : '');
+  const shareStep = 1 / 10 ** shareDecimals;
+
+  const resetReceivableDestination = () => {
+    setReceivableChoice('');
+    setReceivableDebtId('');
+    setReceivableEquivalent('');
+  };
 
   useEffect(() => {
     if (!isOpen) return;
@@ -56,6 +83,10 @@ export default function TransactionApplicationSheet({
     setTargetType(presetTargetType || 'DEBT');
     setTargetId(presetTargetId != null ? String(presetTargetId) : '');
     setManualTargetAmount('');
+    setOutgoingAction('RECEIVABLE');
+    setReceivablePerson({ name: '', id: '' });
+    setExpenseShare(null);
+    resetReceivableDestination();
     setError('');
 
     if (fixedTransaction && (presetTargetType || 'DEBT') === 'DEBT' && fixedTransaction.type === 'OUT') {
@@ -207,7 +238,16 @@ export default function TransactionApplicationSheet({
     if (!selectedTransaction) { setError('Selecciona una transacción.'); return; }
     setSaving(true);
     try {
-      if (isOutgoingDebtMode) {
+      if (isExpenseOriginMode) {
+        if (openReceivables.length && !receivableChoice) throw new Error('Elige si quieres sumar el gasto o crear otra deuda.');
+        if (receivableChoice === 'ADD' && !destinationReceivable) throw new Error('Selecciona la deuda a la que quieres sumar el gasto.');
+        await applyExpenseReceivable(db, {
+          transactionId: selectedTransaction.id, thirdPartyId: receivablePerson.id,
+          sourceAmount: shareInput,
+          targetId: receivableChoice === 'ADD' ? destinationReceivable.id : null,
+          createNew: receivableChoice === 'NEW', manualTargetAmount: receivableEquivalent,
+        });
+      } else if (isOutgoingDebtMode) {
         if (!selectedThirdPartyId) throw new Error('Selecciona la persona titular de las deudas.');
         const destination = buildMultiDebtDestination({
           panelState: multiDebtState,
@@ -272,6 +312,8 @@ export default function TransactionApplicationSheet({
               value={transactionId}
               onChange={event => {
                 setTransactionId(event.target.value);
+                setExpenseShare(null);
+                resetReceivableDestination();
                 if (presetTargetId) {
                   setMultiDebtState(createEmptyMultiDebtState({ selectedDebtIds: [Number(presetTargetId)] }));
                 }
@@ -293,7 +335,63 @@ export default function TransactionApplicationSheet({
           </FormField>
         )}
 
-        {isOutgoingDebtMode ? (
+        {isOutgoingDebtMode && canCreateReceivable && thirdPartiesWithOpenPayables.length > 0 && (
+          <FormField label="Aplicar gasto" htmlFor="application-outgoing-action">
+            <SelectInput id="application-outgoing-action" value={outgoingAction} onChange={event => setOutgoingAction(event.target.value)}>
+              <option value="RECEIVABLE">Cobrar este gasto</option>
+              <option value="PAYABLE">Aplicar a una deuda por pagar</option>
+            </SelectInput>
+          </FormField>
+        )}
+
+        {isExpenseOriginMode ? (
+          <div className="space-y-3">
+            <ThirdPartyPicker id="application-receivable-person" label="Quién debe este gasto"
+              inputValue={receivablePerson.name} selectedId={receivablePerson.id} thirdParties={thirdParties}
+              required onChange={(name, id) => {
+                setReceivablePerson({ name, id });
+                if (id !== receivablePerson.id) resetReceivableDestination();
+              }} />
+            <FormField label={`Importe por cobrar (${selectedTransaction.currency})`} htmlFor="application-expense-share">
+              <NumberInput id="application-expense-share" value={shareInput} max={fullExpense}
+                min={shareStep} step={shareStep}
+                inputMode="decimal" required onChange={event => setExpenseShare(event.target.value)} />
+            </FormField>
+            {Number(shareInput) > 0 && Number(shareInput) < fullExpense && (
+              <p className="text-[11px] text-noria-muted">El restante queda como gasto propio en su categoría original.</p>
+            )}
+            {openReceivables.length > 0 && (
+              <FormField label="¿Sumar a deuda existente o crear deuda nueva?" htmlFor="application-receivable-choice"
+                hint={accumulableReceivables.length ? undefined : 'Las deudas con cuotas se mantienen separadas.'}>
+                <SelectInput id="application-receivable-choice" value={receivableChoice} required onChange={event => {
+                  resetReceivableDestination();
+                  setReceivableChoice(event.target.value);
+                }}>
+                  <option value="" disabled>Elige una opción…</option>
+                  <option value="ADD" disabled={!accumulableReceivables.length}>Sumar a deuda existente</option>
+                  <option value="NEW">Crear deuda nueva</option>
+                </SelectInput>
+              </FormField>
+            )}
+            {openReceivables.length > 0 && receivableChoice === 'ADD' && (
+              <FormField label="Deuda por cobrar" htmlFor="application-receivable-debt">
+                <SelectInput id="application-receivable-debt" value={receivableDebtId} required onChange={event => {
+                  setReceivableDebtId(event.target.value);
+                  setReceivableEquivalent('');
+                }}>
+                  <option value="" disabled>Selecciona…</option>
+                  {accumulableReceivables.map(debt => <option key={debt.id} value={debt.id}>{debtLabel(debt)}</option>)}
+                </SelectInput>
+              </FormField>
+            )}
+            {receivableChoice === 'ADD' && destinationReceivable && destinationReceivable.currency !== selectedTransaction.currency && (
+              <FormField label={`Equivalente en ${destinationReceivable.currency}`} htmlFor="application-receivable-equivalent">
+                <NumberInput id="application-receivable-equivalent" value={receivableEquivalent} min="0" step="any"
+                  inputMode="decimal" required onChange={event => setReceivableEquivalent(event.target.value)} />
+              </FormField>
+            )}
+          </div>
+        ) : isOutgoingDebtMode ? (
           <div className="space-y-3">
             <FormField label="Persona con deudas abiertas" htmlFor="application-third-party">
               <SelectInput
@@ -330,7 +428,7 @@ export default function TransactionApplicationSheet({
               <FormField label="Deuda" htmlFor="application-debt">
                 <SelectInput id="application-debt" value={targetId} onChange={event => { setTargetId(event.target.value); setManualTargetAmount(''); }} required>
                   <option value="" disabled>Selecciona...</option>
-                  {debts.filter(debt => debt.status !== 'SETTLED' && (!selectedTransaction
+                  {debts.filter(debt => !['SETTLED', 'CANCELLED', 'WRITTEN_OFF'].includes(debt.status) && (!selectedTransaction
                     || (debt.type === 'PAGAR' && selectedTransaction.type === 'OUT')
                     || (debt.type === 'COBRAR' && selectedTransaction.type === 'IN')))
                     .map(debt => <option key={debt.id} value={debt.id}>{debtLabel(debt)}</option>)}

@@ -5,6 +5,7 @@ import { validateMultiDebtAllocation } from '../utils/debtAllocation.js';
 import { consumeCurrencyLots, parseLotConsumption, restoreCurrencyLots, stringifyLotConsumption } from './currencyLots.js';
 import {
   addApplicationInTransaction,
+  assertDebtOriginRemoval,
   APPLICATION_KINDS,
   APPLICATION_TARGETS,
   getDebtPaidAmountInTransaction,
@@ -612,7 +613,7 @@ export function createReceiptExpense(database, input) {
   });
 }
 
-export async function revertReceiptGroupInTransaction(database, receiptId, { preservePayable = false } = {}) {
+export async function revertReceiptGroupInTransaction(database, receiptId, { preservePayable = false, forEdit = false } = {}) {
   const receipt = await database.receipts.get(receiptId);
   const transactions = await database.transactions.where('receiptId').equals(receiptId).toArray();
   if (!receipt || transactions.length === 0) throw new Error('El grupo ya no existe.');
@@ -636,36 +637,35 @@ export async function revertReceiptGroupInTransaction(database, receiptId, { pre
   for (const app of applications) {
     if (app.kind === APPLICATION_KINDS.DEBT_ORIGIN && !generatedDebtMap.has(app.targetId)) {
       const debt = await database.debts.get(app.targetId);
-      if (debt?.generatedFromReceipt) generatedDebtMap.set(debt.id, debt);
+      if (debt?.generatedFromReceipt || debt?.generatedFromExpense) generatedDebtMap.set(debt.id, debt);
     }
   }
 
-  for (const debtId of generatedDebtMap.keys()) {
-    const externalPayments = await database.transaction_applications
-      .where('[targetType+targetId]').equals(['DEBT', debtId])
-      .filter(item => item.kind === APPLICATION_KINDS.DEBT_PAYMENT && !transactionIds.has(item.transactionId))
-      .count();
-    if (externalPayments > 0) {
-      throw new Error('No se puede revertir porque una deuda generada por este movimiento ya tiene cobros registrados. Reviértelos primero.');
-    }
+  if (forEdit && (applications.some(app => app.isExpenseOrigin)
+      || [...generatedDebtMap.values()].some(debt => debt.hasExpenseOrigins))) {
+    throw new Error('Desvincula primero los gastos acumulados para editar el ticket.');
   }
 
-  if (applications.length > 0) {
-    await database.transaction_applications.bulkDelete(applications.map(item => item.id));
+  const removedIds = new Set(applications.map(app => app.id));
+  const originDebtIds = new Set(applications
+    .filter(app => app.targetType === APPLICATION_TARGETS.DEBT && app.kind === APPLICATION_KINDS.DEBT_ORIGIN)
+    .map(app => app.targetId));
+  for (const debtId of originDebtIds) {
+    await assertDebtOriginRemoval(database, debtId, removedIds);
   }
+  if (removedIds.size > 0) await database.transaction_applications.bulkDelete([...removedIds]);
 
-  for (const debtId of generatedDebtMap.keys()) {
-    await database.anchors.filter(anchor => anchor.debtId === debtId).delete();
-    await database.debts.delete(debtId);
-  }
-
-  const affectedDebtIds = [...new Set(
-    applications
-      .filter(item => item.targetType === APPLICATION_TARGETS.DEBT && !generatedDebtMap.has(item.targetId))
-      .map(item => item.targetId)
-  )];
+  const affectedDebtIds = new Set([...generatedDebtMap.keys(), ...applications
+    .filter(app => app.targetType === APPLICATION_TARGETS.DEBT).map(app => app.targetId)]);
   for (const debtId of affectedDebtIds) {
-    await refreshDebtInTransaction(database, debtId);
+    const refreshed = await refreshDebtInTransaction(database, debtId);
+    if (!refreshed || !generatedDebtMap.has(debtId)) continue;
+    if (refreshed.totalAmount === 0 && refreshed.paidAmount === 0) {
+      await database.anchors.filter(anchor => anchor.debtId === debtId).delete();
+      await database.debts.delete(debtId);
+    } else if (refreshed.receiptId === receiptId || refreshed.splitGroupId === receiptId) {
+      await database.debts.update(debtId, { receiptId: null, splitGroupId: null });
+    }
   }
 
   const affectedPeriodIds = [...new Set(applications.map(item => item.periodId).filter(Boolean))];
@@ -729,7 +729,7 @@ export async function updateTransactionGroup(database, receiptId, newInput) {
     if (receipt && (receipt.paymentOrigin === 'THIRD_PARTY') !== thirdPartyPaid) {
       throw new Error('El origen de pago se conserva al editar.');
     }
-    const previous = await revertReceiptGroupInTransaction(database, receiptId, { preservePayable: true });
+    const previous = await revertReceiptGroupInTransaction(database, receiptId, { preservePayable: true, forEdit: true });
     return writeTransactionGroupInTransaction(database, newInput, {
       previousPayableId: previous.receipt.thirdPartyPayableId,
       reuseReceiptId: receiptId,

@@ -5,6 +5,7 @@ import { db } from '../db/db.js';
 import { Plus, X, ArrowDownLeft, ArrowUpRight, ArrowLeftRight, Calculator, Coins, Users, ChevronDown, ChevronUp } from 'lucide-react';
 import { useNavigate } from 'react-router-dom';
 import ThirdPartyPaymentFields, { emptyThirdPartyPayment, PaymentOriginChoice } from './ThirdPartyPaymentFields.jsx';
+import DebtPaymentSheet from './DebtPaymentSheet.jsx';
 import { createThirdPartyExpense } from '../db/transactionSafety.js';
 import { getManualBaseAmount, getParityUnitsPerBase } from '../utils/currency.js';
 import CategorySelect from './CategorySelect.jsx';
@@ -76,6 +77,7 @@ const groupAccountsByInstitution = (accountList, instList) => {
 export default function FAB({ onDivideReceipt } = {}) {
   const navigate = useNavigate();
   const [isOpen, setIsOpen] = useState(false);
+  const [collectionDraft, setCollectionDraft] = useState(null);
   const [activeForm, setActiveForm] = useState(null); // 'GASTO' | 'INGRESO' | 'TRANSFERENCIA'
   const sheetRef = useRef(null);
 
@@ -780,6 +782,11 @@ export default function FAB({ onDivideReceipt } = {}) {
 
   return (
     <>
+      {collectionDraft && (
+        <DebtPaymentSheet isOpen selectReceivable incomeDraft={collectionDraft}
+          onClose={() => setCollectionDraft(null)} activeAccounts={activeAccounts} institutions={institutions}
+          instruments={instruments} dbCurrencies={dbCurrencies} />
+      )}
       {/* FAB + action panel */}
       <div className="fixed bottom-20 right-6 z-40" id="fab-container">
 
@@ -866,6 +873,15 @@ export default function FAB({ onDivideReceipt } = {}) {
                     </button>
                   </div>
 
+                  {activeForm === 'INGRESO' && (
+                    <button type="button" className="w-full border border-[#647C78] px-3 py-2 text-left font-mono text-[10px] font-bold uppercase text-[#647C78]"
+                      onClick={() => {
+                        setCollectionDraft({ date, amount, accountId, description, lotExchangeRate: exchangeRate });
+                        closeSheet();
+                      }}>
+                      Es cobro de una deuda
+                    </button>
+                  )}
                   {activeForm === 'TRANSFERENCIA' ? (
                     /* TRANSFERENCIA - Dual Amount Inputs */
                     <div className="space-y-4 animate-fade-in">

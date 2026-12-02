@@ -591,6 +591,9 @@ export default function SettingsScreen() {
         const debts = () => db.debts.where('thirdPartyId').equals(id);
         const payerExpense = await transactions().filter(tx => tx.paymentOrigin === 'THIRD_PARTY').first();
         const payable = await debts().filter(debt => debt.generatedFromThirdPartyExpense).first();
+        if (await debts().filter(debt => debt.hasExpenseOrigins).first()) {
+          throw new Error('Desvincula primero los gastos de las cuentas por cobrar de esta persona.');
+        }
         if (payerExpense || payable) throw new Error('Este tercero está vinculado a un gasto o ticket que pagó.');
         await transactions().modify({ thirdPartyId: null });
         await debts().modify({ thirdPartyId: null });

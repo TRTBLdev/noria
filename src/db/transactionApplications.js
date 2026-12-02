@@ -1,7 +1,7 @@
 import { convertAmountToBase, getParityUnitsPerBase } from '../utils/currency.js';
 import { validateMultiDebtAllocation } from '../utils/debtAllocation.js';
 import { allocateAmount, distributeLotConsumptions, getCurrencyDecimals, roundMoney } from '../utils/moneyAllocation.js';
-import { consumeCurrencyLots, parseLotConsumption, stringifyLotConsumption } from './currencyLots.js';
+import { consumeCurrencyLots, createCurrencyLot, parseLotConsumption, stringifyLotConsumption } from './currencyLots.js';
 import { findGoalPeriodForDate, refreshGoalPeriodInTransaction } from './spendingGoals.js';
 
 export const APPLICATION_TARGETS = {
@@ -20,6 +20,48 @@ const positive = value => Number.isFinite(Number(value)) && Number(value) > 0;
 export function isPersonalExpenseTransaction(transaction) {
   return transaction?.type === 'OUT' && !transaction.isPayerShare && !transaction.isThirdPartyExpenseReimbursement
     && !['DEBT_PAYMENT', 'RECEIVABLE_ADVANCE', 'LOAN_DISBURSEMENT'].includes(transaction.cashflowKind);
+}
+
+export function getPersonalExpensePortion(transaction) {
+  if (isPersonalExpenseTransaction(transaction)) return transaction;
+  if (transaction?.cashflowKind !== 'RECEIVABLE_ADVANCE' || !transaction.personalExpenseRemainder) return null;
+  return { ...transaction, ...transaction.personalExpenseRemainder };
+}
+
+export function isBudgetIncomeTransaction(transaction) {
+  return transaction?.type === 'IN' && !['LOAN_PROCEEDS', 'DEBT_PAYMENT'].includes(transaction.cashflowKind);
+}
+
+export function isOpenReceivable(debt) {
+  return debt?.type === 'COBRAR' && !['SETTLED', 'WRITTEN_OFF', 'CANCELLED'].includes(debt.status)
+    && roundMoney(Number(debt.totalAmount || debt.amount || 0) - Number(debt.paidAmount || 0), 8) > 0;
+}
+
+function getDebtTotal(debt, applications) {
+  if (!debt.generatedFromReceipt && debt.expenseOriginPrincipal == null) {
+    return Number(debt.totalAmount || debt.amount || 0);
+  }
+  const originTotal = applications
+    .filter(app => app.kind === 'DEBT_ORIGIN' && (debt.generatedFromReceipt || app.isExpenseOrigin))
+    .reduce((sum, app) => sum + Number(app.targetAmount || 0), 0);
+  return roundMoney((debt.expenseOriginPrincipal || 0) + originTotal, 8);
+}
+
+export async function assertDebtOriginRemoval(database, debtId, removedIds) {
+  const debt = await database.debts.get(debtId);
+  if (!debt) return;
+  const applications = await database.transaction_applications.where('[targetType+targetId]').equals(['DEBT', debtId]).toArray();
+  const remaining = applications.filter(app => !removedIds.has(app.id));
+  const payments = remaining.filter(app => app.kind === 'DEBT_PAYMENT');
+  const paid = roundMoney(payments.reduce((sum, app) => sum + Number(app.targetAmount || 0), 0), 8);
+  const accumulatesExpenses = debt.expenseOriginPrincipal != null || applications.some(app => app.isExpenseOrigin);
+
+  if (accumulatesExpenses && getDebtTotal(debt, remaining) < paid) {
+    throw new Error('El nuevo total no cubre los cobros registrados. Desvincula primero el cobro o la compensación.');
+  }
+  if (!accumulatesExpenses && payments.length > 0) {
+    throw new Error('La deuda originada ya tiene cobros registrados. Reviértelos antes de separar su origen.');
+  }
 }
 
 export function getImplicitRate(application) {
@@ -116,20 +158,20 @@ export async function refreshDebtInTransaction(database, debtId) {
   const applications = await database.transaction_applications
     .where('[targetType+targetId]').equals(['DEBT', debtId])
     .toArray();
-  const paidAmount = applications
+  const paidAmount = roundMoney(applications
     .filter(application => application.kind === 'DEBT_PAYMENT')
-    .reduce((sum, application) => sum + (Number(application.targetAmount) || 0), 0);
-  const originTotal = applications
-    .filter(application => application.kind === 'DEBT_ORIGIN')
-    .reduce((sum, application) => sum + (Number(application.targetAmount) || 0), 0);
-  const totalAmount = debt.generatedFromReceipt ? originTotal : Number(debt.totalAmount || debt.amount || 0);
-  const status = totalAmount > 0 && paidAmount >= totalAmount - 0.001
+    .reduce((sum, application) => sum + (Number(application.targetAmount) || 0), 0), 8);
+  const totalAmount = getDebtTotal(debt, applications);
+  const hasExpenseOrigins = applications.some(app => app.kind === 'DEBT_ORIGIN' && app.isExpenseOrigin);
+  const expenseOriginPrincipal = hasExpenseOrigins || debt.generatedFromExpense ? debt.expenseOriginPrincipal : null;
+  const status = totalAmount > 0 && paidAmount >= totalAmount
     ? 'SETTLED'
     : (debt.status === 'WRITTEN_OFF' ? 'WRITTEN_OFF' : 'ACTIVE');
   await database.debts.update(debtId, {
     amount: totalAmount,
     totalAmount,
     paidAmount,
+    ...(hasExpenseOrigins || debt.hasExpenseOrigins ? { hasExpenseOrigins, expenseOriginPrincipal } : {}),
     status,
     settledDate: status === 'SETTLED' ? (debt.settledDate || new Date()) : null,
   });
@@ -146,7 +188,7 @@ export async function refreshDebtInTransaction(database, debtId) {
     });
     coveredBefore += anchorAmount;
   }
-  return { ...debt, totalAmount, paidAmount, status };
+  return { ...debt, totalAmount, paidAmount, status, hasExpenseOrigins, expenseOriginPrincipal };
 }
 
 export async function addApplicationInTransaction(database, {
@@ -165,6 +207,7 @@ export async function addApplicationInTransaction(database, {
   baseCurrency,
   currencies = [],
   periodId = null,
+  isExpenseOrigin = false,
 }) {
   if (transaction?.paymentOrigin === 'THIRD_PARTY' && (targetType === APPLICATION_TARGETS.DEBT || transaction.isPayerShare)) {
     throw new Error('El gasto pagado por un tercero no se puede aplicar a ese destino.');
@@ -189,6 +232,7 @@ export async function addApplicationInTransaction(database, {
       throw new Error('Esta deuda ya está vinculada a la transacción.');
     }
     if (kind === APPLICATION_KINDS.DEBT_PAYMENT) {
+      if (['SETTLED', 'WRITTEN_OFF', 'CANCELLED'].includes(debt.status)) throw new Error('La deuda ya no está abierta.');
       const compatible = (debt.type === 'PAGAR' && transaction.type === 'OUT')
         || (debt.type === 'COBRAR' && transaction.type === 'IN');
       if (!compatible) throw new Error('El sentido de la transacción no corresponde con el tipo de deuda.');
@@ -227,8 +271,8 @@ export async function addApplicationInTransaction(database, {
 
     if (kind === APPLICATION_KINDS.DEBT_PAYMENT) {
       const paid = await getDebtPaidAmountInTransaction(database, debt.id);
-      const remaining = Math.max(0, Number(debt.totalAmount || debt.amount || 0) - paid);
-      if (equivalent.targetAmount > remaining + 0.001) {
+      const remaining = Math.max(0, roundMoney(Number(debt.totalAmount || debt.amount || 0) - paid, 8));
+      if (roundMoney(equivalent.targetAmount, 8) > remaining) {
         const error = new Error(`El equivalente excede el saldo de la deuda por ${(equivalent.targetAmount - remaining).toFixed(2)} ${debt.currency}. Divide la transacción.`);
         error.code = 'DEBT_OVERPAYMENT';
         error.remainingAmount = remaining;
@@ -249,6 +293,7 @@ export async function addApplicationInTransaction(database, {
       targetId: debt.id,
       kind,
       ...equivalent,
+      ...(isExpenseOrigin ? { isExpenseOrigin } : {}),
       appliedRate: resolvedAppliedRate,
       allocationOrder,
       previousCashflowKind: firstPrev?.previousCashflowKind ?? (transaction.cashflowKind || null),
@@ -272,14 +317,15 @@ export async function addApplicationInTransaction(database, {
         pillar: null,
       });
     } else {
-      const originCashflowKind = transaction.receiptId
-        ? 'RECEIVABLE_ADVANCE'
-        : (transaction.cashflowKind || (debt.type === 'PAGAR' ? 'LOAN_PROCEEDS' : 'LOAN_DISBURSEMENT'));
+      const isAdvance = debt.type === 'COBRAR' && (isExpenseOrigin || transaction.receiptId || transaction.cashflowKind !== 'LOAN_DISBURSEMENT');
+      const originCashflowKind = isAdvance
+        ? 'RECEIVABLE_ADVANCE' : (transaction.cashflowKind || (debt.type === 'PAGAR' ? 'LOAN_PROCEEDS' : 'LOAN_DISBURSEMENT'));
       await database.transactions.update(transaction.id, {
         applicationId,
         debtId: debt.id,
         applicationCount: totalCount,
         cashflowKind: originCashflowKind,
+        ...(isAdvance ? { tagId: null, pillar: null } : {}),
       });
     }
 
@@ -325,6 +371,133 @@ export async function addApplicationInTransaction(database, {
   throw new Error('El tipo de destino no es compatible.');
 }
 
+export function applyExpenseReceivable(database, { transactionId, thirdPartyId, targetId, createNew = false, sourceAmount, manualTargetAmount }) {
+  return database.transaction('rw', [database.transactions, database.transaction_applications, database.debts,
+    database.anchors, database.third_parties, database.currencies], async () => {
+    const transaction = await database.transactions.get(transactionId);
+    if (!isPersonalExpenseTransaction(transaction) || transaction.paymentOrigin === 'THIRD_PARTY' || transaction.accountId == null
+        || await database.transaction_applications.where('transactionId').equals(transactionId).count()) {
+      throw new Error('Selecciona un gasto propio sin otros vínculos.');
+    }
+
+    const person = await database.third_parties.get(Number(thirdPartyId));
+    if (!person) throw new Error('Selecciona la persona que debe este gasto.');
+    const currencies = await database.currencies.toArray();
+    const sourceDecimals = getCurrencyDecimals(transaction.currency, currencies);
+    const total = roundMoney(transaction.amount, sourceDecimals);
+    const amount = roundMoney(Number(sourceAmount ?? total), sourceDecimals);
+    if (!positive(amount) || amount > total) throw new Error('Indica un importe mayor a cero que no exceda el gasto.');
+
+    let debt;
+    if (targetId) {
+      debt = await database.debts.get(Number(targetId));
+      if (!isOpenReceivable(debt) || debt.thirdPartyId !== person.id || debt.isRecurring
+          || await database.anchors.where('debtId').equals(debt.id).count()) {
+        throw new Error('Selecciona una deuda abierta sin cuotas de la misma persona.');
+      }
+    } else {
+      const open = await database.debts.where('thirdPartyId').equals(person.id).filter(isOpenReceivable).first();
+      if (open && !createNew) throw new Error('Elige si quieres sumar a una deuda existente o crear otra.');
+      const newId = await database.debts.add({
+        type: 'COBRAR', thirdPartyId: person.id, currency: transaction.currency, amount: 0, totalAmount: 0,
+        paidAmount: 0, status: 'ACTIVE', expenseOriginPrincipal: 0, generatedFromExpense: true,
+        description: transaction.description || 'Gasto por cobrar', createdAt: transaction.date || new Date(), dueDate: null,
+      });
+      debt = await database.debts.get(newId);
+    }
+
+    const crossCurrency = transaction.currency !== debt.currency;
+    const destinationAmount = crossCurrency
+      ? roundMoney(Number(manualTargetAmount), getCurrencyDecimals(debt.currency, currencies)) : amount;
+    if (!positive(destinationAmount)) throw new Error('Indica un equivalente positivo en la moneda de la deuda.');
+    if (!debt.generatedFromReceipt && debt.expenseOriginPrincipal == null) {
+      await database.debts.update(debt.id, { expenseOriginPrincipal: Number(debt.totalAmount || debt.amount || 0) });
+    }
+
+    const remainder = roundMoney(total - amount, sourceDecimals);
+    const application = await addApplicationInTransaction(database, {
+      transaction, targetType: APPLICATION_TARGETS.DEBT, targetId: debt.id, kind: APPLICATION_KINDS.DEBT_ORIGIN,
+      isExpenseOrigin: true, sourceAmountOverride: amount, targetAmountOverride: destinationAmount,
+      rateSourceOverride: crossCurrency ? 'MANUAL' : 'SAME_CURRENCY',
+    });
+    if (remainder > 0) {
+      await database.transactions.update(transaction.id, {
+        personalExpenseRemainder: {
+          amount: remainder, tagId: transaction.tagId ?? null, pillar: transaction.pillar ?? null,
+          baseAmount: Number.isFinite(transaction.baseAmount) ? roundMoney(transaction.baseAmount * remainder / total, 6) : null,
+        },
+      });
+    }
+    return application;
+  });
+}
+
+export function registerDebtPayment(database, {
+  debtId, accountId, instrumentId = null, debtAmount, accountAmount, lotExchangeRate,
+  date = new Date(), note = '', description, anchorId = null,
+}) {
+  return database.transaction('rw', [database.debts, database.transactions, database.accounts, database.lots,
+    database.anchors, database.transaction_applications, database.app_config, database.currencies, database.instruments], async () => {
+    const debt = await database.debts.get(Number(debtId));
+    if (!debt || !['COBRAR', 'PAGAR'].includes(debt.type) || ['SETTLED', 'WRITTEN_OFF', 'CANCELLED'].includes(debt.status)) {
+      throw new Error('Selecciona una deuda abierta.');
+    }
+    const account = await database.accounts.get(Number(accountId));
+    if (!account || account.isArchived) throw new Error('Selecciona una cuenta activa.');
+    const instrument = instrumentId ? await database.instruments.get(Number(instrumentId)) : null;
+    if (instrumentId && instrument?.accountId !== account.id) throw new Error('El medio de pago ya no corresponde a esa cuenta.');
+    const baseCurrency = (await database.app_config.get('baseCurrency'))?.value;
+    const lotCurrency = (await database.app_config.get('lotCurrency'))?.value;
+    const currencies = await database.currencies.toArray();
+    const targetAmount = roundMoney(Number(debtAmount), getCurrencyDecimals(debt.currency, currencies));
+    const crossCurrency = debt.currency !== account.currency;
+    const amount = crossCurrency ? roundMoney(Number(accountAmount), getCurrencyDecimals(account.currency, currencies)) : targetAmount;
+    if (!positive(targetAmount) || !positive(amount)) throw new Error('Indica importes mayores a cero.');
+    const dateValue = date instanceof Date ? date : new Date(String(date) + 'T12:00:00');
+    if (!Number.isFinite(dateValue.getTime())) throw new Error('Selecciona una fecha válida.');
+
+    const isCollection = debt.type === 'COBRAR';
+    const txData = {
+      date: dateValue, type: isCollection ? 'IN' : 'OUT', amount, currency: account.currency,
+      accountId: account.id, instrumentId: instrument?.id ?? null, debtId: debt.id, anchorId,
+      description: description || ((isCollection ? 'Cobro: ' : 'Pago: ') + debt.description),
+      ...(debt.generatedFromThirdPartyExpense ? { isThirdPartyExpenseReimbursement: true } : {}),
+    };
+    const converted = convertAmountToBase(amount, account.currency, baseCurrency, [], currencies);
+    if (converted !== null) {
+      txData.baseAmount = converted;
+      txData.baseCurrency = baseCurrency;
+    }
+    if (account.currency === lotCurrency) {
+      if (isCollection) {
+        const knownBase = convertAmountToBase(targetAmount, debt.currency, baseCurrency, [], currencies);
+        if (knownBase === null && !positive(lotExchangeRate)) throw new Error('Indica una tasa válida para valorar el lote del cobro.');
+        txData.baseAmount = knownBase ?? amount / Number(lotExchangeRate);
+        txData.baseCurrency = baseCurrency;
+      } else {
+        const consumed = await consumeCurrencyLots(database, { accountId: account.id, currency: lotCurrency, amount });
+        txData.baseAmount = consumed.baseAmount;
+        txData.baseCurrency = consumed.baseCurrency;
+        txData.lotConsumption = stringifyLotConsumption(consumed.consumptions);
+      }
+    }
+
+    const transactionId = await database.transactions.add(txData);
+    if (isCollection && account.currency === lotCurrency) {
+      await createCurrencyLot(database, {
+        transactionId, accountId: account.id, currency: lotCurrency, amount,
+        costCurrency: baseCurrency, costAmount: txData.baseAmount, date: dateValue, sourceType: 'DEBT_PAYMENT',
+      });
+    }
+    await database.accounts.update(account.id, { balance: account.balance + (isCollection ? amount : -amount) });
+    return addApplicationInTransaction(database, {
+      transaction: { ...txData, id: transactionId },
+      targetType: APPLICATION_TARGETS.DEBT, targetId: debt.id, kind: APPLICATION_KINDS.DEBT_PAYMENT,
+      manualTargetAmount: crossCurrency ? targetAmount : null, note: note.trim() || null, baseCurrency, currencies,
+    });
+  });
+}
+
 export async function applyExistingTransaction(database, options) {
   const tables = [
     database.transactions,
@@ -352,16 +525,10 @@ export async function unlinkApplicationsInTransaction(database, transactionId, {
     throw new Error('Este vínculo heredado no puede separarse de forma segura.');
   }
 
-  for (const app of toRemove) {
-    if (app.kind === APPLICATION_KINDS.DEBT_ORIGIN) {
-      const payments = await database.transaction_applications
-        .where('[targetType+targetId]').equals(['DEBT', app.targetId])
-        .filter(item => item.kind === APPLICATION_KINDS.DEBT_PAYMENT)
-        .count();
-      if (payments > 0) {
-        throw new Error('La deuda originada ya tiene pagos. Reviértelos antes de separar su origen.');
-      }
-    }
+  const removedIds = new Set(toRemove.map(app => app.id));
+  const originDebtIds = new Set(toRemove.filter(app => app.kind === 'DEBT_ORIGIN').map(app => app.targetId));
+  for (const debtId of originDebtIds) {
+    await assertDebtOriginRemoval(database, debtId, removedIds);
   }
 
   for (const app of toRemove) {
@@ -373,7 +540,7 @@ export async function unlinkApplicationsInTransaction(database, transactionId, {
   )];
   for (const debtId of affectedDebtIds) {
     const refreshed = await refreshDebtInTransaction(database, debtId);
-    if (refreshed?.generatedFromReceipt && refreshed.totalAmount <= 0.001) {
+    if ((refreshed?.generatedFromReceipt || refreshed?.generatedFromExpense) && refreshed.totalAmount === 0 && refreshed.paidAmount === 0) {
       await database.anchors.filter(anchor => anchor.debtId === debtId).delete();
       await database.debts.delete(debtId);
     }
@@ -404,6 +571,7 @@ export async function unlinkApplicationsInTransaction(database, transactionId, {
         debtId: null,
         applicationCount: 0,
         cashflowKind: restoredCashflowKind,
+        ...(first.isExpenseOrigin ? { personalExpenseRemainder: null } : {}),
         tagId: first.previousTagId ?? tx.tagId ?? null,
         pillar: first.previousPillar ?? tx.pillar ?? null,
       });

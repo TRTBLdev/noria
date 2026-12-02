@@ -8,7 +8,7 @@ import FAB from '../components/FAB';
 import { ArrowLeft, ChevronLeft, ChevronRight, ChevronDown, ChevronUp, Search, TrendingUp, TrendingDown, Layers, Grid, Pencil } from 'lucide-react';
 import { formatCurrency } from '../utils/format';
 import { convertAmountToBase } from '../utils/currency.js';
-import { isPersonalExpenseTransaction } from '../db/transactionApplications.js';
+import { getPersonalExpensePortion, isBudgetIncomeTransaction } from '../db/transactionApplications.js';
 
 const MONTH_NAMES_SHORT = ['ENE', 'FEB', 'MAR', 'ABR', 'MAY', 'JUN', 'JUL', 'AGO', 'SEP', 'OCT', 'NOV', 'DIC'];
 const MONTH_NAMES_FULL = [
@@ -264,12 +264,12 @@ export default function BudgetFull() {
 
       const mIncomes = transactions.filter(t => {
         const d = new Date(t.date);
-        return d >= start && d <= end && t.type === 'IN' && t.cashflowKind !== 'LOAN_PROCEEDS';
+        return d >= start && d <= end && isBudgetIncomeTransaction(t);
       });
       const mExpenses = transactions.filter(t => {
         const d = new Date(t.date);
-        return d >= start && d <= end && t.type === 'OUT' && isPersonalExpenseTransaction(t);
-      });
+        return d >= start && d <= end;
+      }).map(getPersonalExpensePortion).filter(Boolean);
 
       const income = mIncomes.reduce((sum, t) => sum + transactionAmountInBase(t), 0);
       const expense = mExpenses.reduce((sum, t) => sum + transactionAmountInBase(t), 0);
@@ -325,8 +325,8 @@ export default function BudgetFull() {
 
         const mTx = transactions.filter(t => {
           const d = new Date(t.date);
-          return d >= start && d <= end && targetTagIds.includes(t.tagId) && t.type === 'OUT' && isPersonalExpenseTransaction(t);
-        });
+          return d >= start && d <= end;
+        }).map(getPersonalExpensePortion).filter(t => t && targetTagIds.includes(t.tagId));
 
         return mTx.reduce((sum, t) => sum + transactionAmountInBase(t), 0);
       });
