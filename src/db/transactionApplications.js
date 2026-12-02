@@ -18,7 +18,7 @@ export const APPLICATION_KINDS = {
 const positive = value => Number.isFinite(Number(value)) && Number(value) > 0;
 
 export function isPersonalExpenseTransaction(transaction) {
-  return transaction?.type === 'OUT'
+  return transaction?.type === 'OUT' && !transaction.isPayerShare && !transaction.isThirdPartyExpenseReimbursement
     && !['DEBT_PAYMENT', 'RECEIVABLE_ADVANCE', 'LOAN_DISBURSEMENT'].includes(transaction.cashflowKind);
 }
 
@@ -166,6 +166,9 @@ export async function addApplicationInTransaction(database, {
   currencies = [],
   periodId = null,
 }) {
+  if (transaction?.paymentOrigin === 'THIRD_PARTY' && (targetType === APPLICATION_TARGETS.DEBT || transaction.isPayerShare)) {
+    throw new Error('El gasto pagado por un tercero no se puede aplicar a ese destino.');
+  }
   if (!transaction?.id) throw new Error('La transacción debe guardarse antes de vincularla.');
   const existingApps = await database.transaction_applications.where('transactionId').equals(transaction.id).toArray();
 
@@ -285,7 +288,7 @@ export async function addApplicationInTransaction(database, {
   }
 
   if (targetType === APPLICATION_TARGETS.SPENDING_GOAL) {
-    if (transaction.type !== 'OUT') throw new Error('Solo los gastos pueden avanzar un objetivo de gasto.');
+    if (transaction.paymentOrigin === 'THIRD_PARTY' || transaction.type !== 'OUT') throw new Error('Solo los gastos pueden avanzar un objetivo de gasto.');
     const goal = await database.spending_goals.get(targetId);
     if (!goal || goal.status === 'ARCHIVED') throw new Error('El objetivo de gasto no está disponible.');
     const period = periodId
@@ -323,8 +326,6 @@ export async function addApplicationInTransaction(database, {
 }
 
 export async function applyExistingTransaction(database, options) {
-  const transaction = await database.transactions.get(options.transactionId);
-  if (!transaction) throw new Error('La transacción ya no existe.');
   const tables = [
     database.transactions,
     database.transaction_applications,
@@ -333,7 +334,14 @@ export async function applyExistingTransaction(database, options) {
     database.spending_goals,
     database.spending_goal_periods,
   ];
-  return database.transaction('rw', tables, () => addApplicationInTransaction(database, { ...options, transaction }));
+  return database.transaction('rw', tables, async () => {
+    const transaction = await database.transactions.get(options.transactionId);
+    if (!transaction) throw new Error('La transacción ya no existe.');
+    if (transaction.paymentOrigin === 'THIRD_PARTY') {
+      throw new Error('Edita el gasto o ticket para cambiar su asignación.');
+    }
+    return addApplicationInTransaction(database, { ...options, transaction });
+  });
 }
 
 export async function unlinkApplicationsInTransaction(database, transactionId, { applicationId = null } = {}) {

@@ -1,8 +1,12 @@
+import { openReceiptDraft } from '../utils/receiptDraft.js';
 import React, { useState, useEffect, useRef, useMemo } from 'react';
 import { useLiveQuery } from 'dexie-react-hooks';
 import { db } from '../db/db.js';
 import { Plus, X, ArrowDownLeft, ArrowUpRight, ArrowLeftRight, Calculator, Coins, Users, ChevronDown, ChevronUp } from 'lucide-react';
 import { useNavigate } from 'react-router-dom';
+import ThirdPartyPaymentFields, { emptyThirdPartyPayment, PaymentOriginChoice } from './ThirdPartyPaymentFields.jsx';
+import { createThirdPartyExpense } from '../db/transactionSafety.js';
+import { getManualBaseAmount, getParityUnitsPerBase } from '../utils/currency.js';
 import CategorySelect from './CategorySelect.jsx';
 import IncomeTypeSelect from './IncomeTypeSelect.jsx';
 import { getIncomeType } from './IncomeTypeIcon.jsx';
@@ -69,7 +73,7 @@ const groupAccountsByInstitution = (accountList, instList) => {
   return groups;
 };
 
-export default function FAB() {
+export default function FAB({ onDivideReceipt } = {}) {
   const navigate = useNavigate();
   const [isOpen, setIsOpen] = useState(false);
   const [activeForm, setActiveForm] = useState(null); // 'GASTO' | 'INGRESO' | 'TRANSFERENCIA'
@@ -97,6 +101,9 @@ export default function FAB() {
   const [sourceMacetaId, setSourceMacetaId] = useState('');
   const [targetMacetaId, setTargetMacetaId] = useState('');
   const [showAdvancedTransferOptions, setShowAdvancedTransferOptions] = useState(false);
+  const [thirdPartyOrigin, setThirdPartyOrigin] = useState(false);
+  const [payer, setPayer] = useState(emptyThirdPartyPayment);
+  const thirdPartyPaid = activeForm === 'GASTO' && thirdPartyOrigin;
   const [selectedPaymentMethod, setSelectedPaymentMethod] = useState('');
 
   const accountGroups = useMemo(
@@ -266,6 +273,8 @@ export default function FAB() {
   }, [activeForm]);
 
   const resetForm = () => {
+    setThirdPartyOrigin(false);
+    setPayer(emptyThirdPartyPayment);
     setAmount('');
     setAmountReceived('');
     setUserEditedReceived(false);
@@ -406,7 +415,8 @@ export default function FAB() {
       return;
     }
     if (type === 'SPLIT_CALC') {
-      navigate('/transactions/receipt');
+      if (onDivideReceipt) onDivideReceipt();
+      else openReceiptDraft(navigate);
       return;
     }
     resetForm();
@@ -418,15 +428,31 @@ export default function FAB() {
     resetForm();
   };
 
+  const divideQuickExpense = () => {
+    const draft = {
+      date, amount, description, paymentMethod: selectedPaymentMethod,
+      paymentCurrency: thirdPartyPaid ? payer.currency : selectedAccount?.currency,
+      thirdPartyPaid, ...(thirdPartyPaid ? { payer } : {}),
+    };
+    if (onDivideReceipt) onDivideReceipt(draft);
+    else openReceiptDraft(navigate, draft);
+    closeSheet();
+  };
+
   const handleSubmit = async (e) => {
     e.preventDefault();
     setError('');
     const parsedAmount = parseFloat(amount);
     if (isNaN(parsedAmount) || parsedAmount <= 0) { setError('Monto inválido'); return; }
-    if (!accountId) { setError('Selecciona una cuenta'); return; }
+    if (!thirdPartyPaid && !accountId) { setError('Selecciona una cuenta'); return; }
 
     try {
-      if (activeForm === 'TRANSFERENCIA') {
+      if (thirdPartyPaid) {
+        await createThirdPartyExpense(db, {
+          date, description: description.trim(), tagId, amount: parsedAmount,
+          thirdPartyId: payer.id, currency: payer.currency, manualBaseAmount: getManualBaseAmount({ amount: parsedAmount, payment: payer, baseCurrency, currencies: dbCurrencies }),
+        });
+      } else if (activeForm === 'TRANSFERENCIA') {
         if (!toAccountId) { setError('Selecciona la cuenta de destino'); return; }
         if (accountId === toAccountId) { setError('Las cuentas de origen y destino deben ser distintas'); return; }
 
@@ -705,6 +731,20 @@ export default function FAB() {
     }
   };
 
+  const amountField = (
+    <div className="py-3 border-b border-[rgba(0,0,0,0.07)]">
+      <label htmlFor="tx-amount" className="label-section mb-2 block">Monto ({thirdPartyPaid ? payer.currency || "—" : selectedAccountCurrency})</label>
+      <input
+        id="tx-amount"
+        type="number" step="0.01" inputMode="decimal"
+        value={amount} onChange={e => setAmount(e.target.value)}
+        placeholder="0.00"
+        className="w-full text-[32px] font-[300] text-noria-text bg-transparent outline-none placeholder:text-[rgba(26,26,26,0.15)]"
+        autoFocus={!thirdPartyPaid} required
+      />
+    </div>
+  );
+
   const options = [
     {
       type: 'INGRESO',
@@ -895,19 +935,20 @@ export default function FAB() {
                   ) : (
                     /* GASTO/INGRESO - Standard Hero Amount Input */
                     <div className="space-y-4">
-                      <div className="py-3 border-b border-[rgba(0,0,0,0.07)]">
-                        <p className="label-section mb-2">Monto ({selectedAccountCurrency})</p>
-                        <input
-                          id="tx-amount"
-                          type="number" step="0.01" inputMode="decimal"
-                          value={amount} onChange={e => setAmount(e.target.value)}
-                          placeholder="0.00"
-                          className="w-full text-[32px] font-[300] text-noria-text bg-transparent outline-none placeholder:text-[rgba(26,26,26,0.15)]"
-                          autoFocus required
-                        />
-                      </div>
-
                       {activeForm === 'GASTO' && (
+                        <PaymentOriginChoice value={thirdPartyPaid ? 'THIRD_PARTY' : 'OWN'}
+                          onChange={value => setThirdPartyOrigin(value === 'THIRD_PARTY')} />
+                      )}
+                      {thirdPartyPaid ? (
+                        <ThirdPartyPaymentFields id="quick-third-party" value={payer} onChange={setPayer}
+                          thirdParties={thirdParties} baseCurrency={baseCurrency} amount={amount} currencies={dbCurrencies}
+                          needsEquivalent={Boolean(baseCurrency && payer.currency && payer.currency !== baseCurrency
+                            && !getParityUnitsPerBase(payer.currency, dbCurrencies))}>
+                          {amountField}
+                        </ThirdPartyPaymentFields>
+                      ) : amountField}
+
+                      {activeForm === 'GASTO' && !thirdPartyPaid && (
                         (() => {
                           if (!selectedPaymentMethod) return null;
                           const instId = selectedPaymentMethod.startsWith('inst-') ? parseInt(selectedPaymentMethod.replace('inst-', '')) : null;
@@ -950,7 +991,7 @@ export default function FAB() {
                       {activeForm === 'GASTO' && (
                         <button
                           type="button"
-                          onClick={() => { closeSheet(); navigate('/transactions/receipt'); }}
+                          onClick={divideQuickExpense}
                           className="w-full border border-[#647C78] px-3 py-2 text-left font-mono text-[10px] font-bold uppercase tracking-[0.08em] text-[#647C78]"
                         >
                           Dividir este movimiento →
@@ -960,7 +1001,7 @@ export default function FAB() {
                   )}
 
                   {/* Tercero / Comercio */}
-                  {(activeForm === 'GASTO' || activeForm === 'INGRESO') && (
+                  {!thirdPartyPaid && (activeForm === 'GASTO' || activeForm === 'INGRESO') && (
                     <div className="relative">
                       <label className="muji-header block mb-1">Tercero / Comercio</label>
                       <input
@@ -1416,7 +1457,7 @@ export default function FAB() {
                     /* Account + Date row standard */
                     <div className="grid grid-cols-2 gap-4">
                       <div>
-                        {activeForm === 'GASTO' ? (
+                        {thirdPartyPaid ? null : activeForm === 'GASTO' ? (
                           <>
                             <label className="muji-header block mb-1">Medio de Pago</label>
                             <select

@@ -90,6 +90,7 @@ export function SegmentedChoice({ label, value, onChange, options, disabledValue
             <button
               key={option.value}
               type="button"
+              aria-pressed={isSelected}
               onClick={() => onChange(option.value)}
               disabled={isDisabled}
               className="border px-2 py-2.5 font-mono text-[10px] font-[700] uppercase tracking-[0.12em] transition-colors focus:outline-none disabled:opacity-30"

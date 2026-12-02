@@ -6,6 +6,8 @@ import { Search, Trash2, Pencil, ArrowDownRight, ArrowUpRight, ArrowLeftRight, C
 import PillarTag from './PillarTag.jsx';
 import CategoryTag from './CategoryTag.jsx';
 import CategoryIcon from './CategoryIcon.jsx';
+import ThirdPartyPaymentFields, { emptyThirdPartyPayment } from './ThirdPartyPaymentFields.jsx';
+import { getManualBaseAmount, getParityUnitsPerBase } from '../utils/currency.js';
 import CategorySelect from './CategorySelect.jsx';
 import IncomeTypeIcon from './IncomeTypeIcon.jsx';
 import { DateInput, FormActions, FormField, FormSheet, NumberInput, SegmentedChoice, TextInput } from './FormSystem.jsx';
@@ -22,16 +24,17 @@ export function getTransactionActionAvailability(transaction, applicationsInput)
   const apps = Array.isArray(applicationsInput)
     ? applicationsInput
     : (applicationsInput ? [applicationsInput] : []);
+  const thirdPartyPaid = transaction.paymentOrigin === 'THIRD_PARTY';
   const hasAnyApp = apps.length > 0;
   const hasLegacy = apps.some(item => item.isLegacy);
   const hasEditableDebtApps = type === 'OUT' && hasAnyApp && !hasLegacy && apps.every(item => item.targetType === 'DEBT');
 
   return {
     edit: !isTransfer && !isAdjustment && !transaction.receiptId && !hasAnyApp,
-    link: !isTransfer && !isAdjustment && !hasAnyApp,
-    editLinks: hasEditableDebtApps,
+    link: !thirdPartyPaid && !isTransfer && !isAdjustment && !hasAnyApp,
+    editLinks: !thirdPartyPaid && hasEditableDebtApps,
     unlink: hasAnyApp && !hasLegacy,
-    split: type === 'OUT' && !transaction.receiptId && !transaction.splitGroupId && !hasAnyApp
+    split: !thirdPartyPaid && type === 'OUT' && !transaction.receiptId && !transaction.splitGroupId && !hasAnyApp
       && !transaction.debtId && !transaction.transferId,
     delete: !transaction.receiptId && !hasLegacy,
   };
@@ -44,7 +47,8 @@ export default function TransactionsSection({
   incomeSources = [],
   incomeTypes = [],
   onDeleteTransaction,
-  onUpdateTransaction
+  onUpdateTransaction,
+  onDivideReceipt,
 }) {
   const navigate = useNavigate();
   const [search, setSearch] = useState('');
@@ -76,6 +80,8 @@ export default function TransactionsSection({
 
   const [editingTx, setEditingTx] = useState(null);
   const [editDesc, setEditDesc] = useState('');
+  const [editPayer, setEditPayer] = useState(emptyThirdPartyPayment);
+  const baseCurrency = useLiveQuery(() => db.app_config.get('baseCurrency'))?.value;
   const [editAmount, setEditAmount] = useState('');
   const [editPillar, setEditPillar] = useState('');
   const [editTagId, setEditTagId] = useState('');
@@ -200,6 +206,9 @@ export default function TransactionsSection({
 
   const handleStartEdit = (tx) => {
     setEditingTx(tx);
+    if (tx.paymentOrigin === 'THIRD_PARTY') {
+      setEditPayer({ name: thirdParties.find(person => person.id === tx.thirdPartyId)?.name || '', id: String(tx.thirdPartyId), currency: tx.currency, equivalent: String(tx.manualBaseAmount ?? '') });
+    }
     setEditDesc(tx.description || '');
     setEditAmount(tx.amount.toString());
     setEditPillar(tx.pillar || 'NEED');
@@ -210,19 +219,20 @@ export default function TransactionsSection({
     setEditDate(d.toISOString().slice(0, 10));
   };
 
-  const handleSaveEdit = (e) => {
+  const handleSaveEdit = async (e) => {
     e.preventDefault();
     const amt = parseFloat(editAmount);
     if (isNaN(amt) || amt <= 0) { alert('Monto inválido'); return; }
 
-    onUpdateTransaction(editingTx.id, {
+    const saved = await onUpdateTransaction(editingTx.id, {
+      ...(editingTx.paymentOrigin === 'THIRD_PARTY' ? { thirdPartyId: editPayer.id, currency: editPayer.currency, manualBaseAmount: getManualBaseAmount({ amount: amt, payment: editPayer, baseCurrency, currencies: dbCurrencies }) } : {}),
       description: editDesc.trim(),
       amount: amt,
       pillar: editingTx.type === 'OUT' ? editPillar : null,
       tagId: getCategoryKindForTransaction(editingTx) && editTagId ? parseInt(editTagId) : null,
       date: new Date(editDate + 'T12:00:00')
     });
-    setEditingTx(null);
+    if (saved !== false) setEditingTx(null);
   };
 
   const getApplications = transactionId => applications.filter(application => application.transactionId === transactionId);
@@ -285,7 +295,10 @@ export default function TransactionsSection({
     const isAdjustment = t.type === 'BALANCE_ADJUSTMENT';
     const isIncome = t.type === 'IN' || t.type === 'TRANSFER_IN' || (isAdjustment && t.adjustmentAmount > 0);
     const isTransfer = t.type.startsWith('TRANSFER_');
-    const accountName = getAccountName(t.accountId);
+    const payerName = thirdParties.find(person => person.id === t.thirdPartyId)?.name;
+    const accountName = t.paymentOrigin === 'THIRD_PARTY'
+      ? (t.isPayerShare ? 'Parte de quien pagó' : 'Pagado por ' + (payerName || 'un tercero'))
+      : getAccountName(t.accountId);
     const category = getTransactionTag(t);
     const source = t.incomeSourceId ? incomeSources.find(item => item.id === t.incomeSourceId) : null;
     const amountSign = isIncome ? '+' : '-';
@@ -488,7 +501,8 @@ export default function TransactionsSection({
     const fragments = transactions.filter(transaction => transaction.receiptId === receiptId);
     if (!receipt || fragments.length === 0) return null;
     const expanded = expandedReceipts.has(receiptId);
-    const accountName = getAccountName(receipt.accountId);
+    const payerName = thirdParties.find(person => person.id === receipt.thirdPartyId)?.name;
+    const accountName = receipt.paymentOrigin === 'THIRD_PARTY' ? 'Pagado por ' + (payerName || 'un tercero') : getAccountName(receipt.accountId);
     const groupKind = receipt.groupKind || 'RECEIPT';
     const counterpartyId = receipt.counterpartyThirdPartyId || receipt.merchantThirdPartyId;
     const counterparty = thirdParties.find(item => item.id === counterpartyId);
@@ -843,8 +857,17 @@ export default function TransactionsSection({
           </div>
 
           <div>
-            <label className="muji-header block mb-1">Tipo</label>
+            <div className="mb-1 flex flex-wrap items-center justify-between gap-x-2">
+              <label className="muji-header" htmlFor="history-type-filter">Tipo</label>
+              {onDivideReceipt && (
+                <button type="button" onClick={() => onDivideReceipt()}
+                  className="whitespace-nowrap font-mono text-[10px] font-bold text-[#647C78] underline underline-offset-2">
+                  Dividir ticket
+                </button>
+              )}
+            </div>
             <select
+              id="history-type-filter"
               value={filterType}
               onChange={e => setFilterType(e.target.value)}
               className="w-full bg-transparent border-0 border-b border-[#1A1A1A]/40 py-1.5 text-[11px] font-mono text-noria-text focus:outline-none focus:border-[#647C78]"
@@ -949,18 +972,18 @@ export default function TransactionsSection({
 
               <div className="grid grid-cols-2 gap-4">
                 <div>
-                  <label className="muji-header block mb-1">Monto ({editingTx.currency})</label>
+                  <label className="muji-header block mb-1">Monto ({editingTx.paymentOrigin === 'THIRD_PARTY' ? editPayer.currency : editingTx.currency})</label>
                   <input
                     type="number"
                     step="0.01"
                     inputMode="decimal"
                     value={editAmount}
                     onChange={e => setEditAmount(e.target.value)}
-                    disabled={editingTx.currency === lotCurrency}
+                    disabled={editingTx.paymentOrigin !== 'THIRD_PARTY' && editingTx.currency === lotCurrency}
                     className="muji-input disabled:opacity-60"
                     required
                   />
-                  {editingTx.currency === lotCurrency && (
+                  {editingTx.paymentOrigin !== 'THIRD_PARTY' && editingTx.currency === lotCurrency && (
                     <p className="mt-1 text-[9px] text-noria-muted">Para cambiar el monto {lotCurrency}, elimina y registra nuevamente.</p>
                   )}
                 </div>
@@ -999,6 +1022,12 @@ export default function TransactionsSection({
                 </div>
               )}
 
+              {editingTx.paymentOrigin === 'THIRD_PARTY' && (
+                <ThirdPartyPaymentFields id="edit-third-party" value={editPayer} onChange={setEditPayer}
+                  thirdParties={thirdParties} baseCurrency={baseCurrency} amount={editAmount} currencies={dbCurrencies}
+                  needsEquivalent={Boolean(editPayer.currency && editPayer.currency !== baseCurrency
+                    && !getParityUnitsPerBase(editPayer.currency, dbCurrencies))} />
+              )}
               {editingTx.type === 'OUT' && (
                 <CategorySelect
                   id="edit-transaction-category"
@@ -1006,6 +1035,7 @@ export default function TransactionsSection({
                   onChange={setEditTagId}
                   tags={tags}
                   kind={getCategoryKindForTransaction(editingTx)}
+                  required={editingTx.paymentOrigin === 'THIRD_PARTY'}
                 />
               )}
 

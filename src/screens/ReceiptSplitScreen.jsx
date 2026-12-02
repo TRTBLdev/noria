@@ -1,6 +1,8 @@
+import ThirdPartyPaymentFields, { emptyThirdPartyPayment, ThirdPartyPicker } from '../components/ThirdPartyPaymentFields.jsx';
+import { getManualBaseAmount, getParityUnitsPerBase } from '../utils/currency.js';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useLiveQuery } from 'dexie-react-hooks';
-import { useNavigate, useParams } from 'react-router-dom';
+import { useLocation, useNavigate, useParams } from 'react-router-dom';
 import { Plus, Trash2, ChevronDown, ChevronUp } from 'lucide-react';
 import { db } from '../db/db.js';
 import Header from '../components/Header.jsx';
@@ -8,6 +10,8 @@ import BottomNav from '../components/BottomNav.jsx';
 import PaymentMethodSelector from '../components/PaymentMethodSelector.jsx';
 import CategorySelect from '../components/CategorySelect.jsx';
 import CurrencyAmount from '../components/CurrencyAmount.jsx';
+import AllocationBalance from '../components/AllocationBalance.jsx';
+import { getReceiptLineOptions, readReceiptDraft } from '../utils/receiptDraft.js';
 import NoriaSwitch from '../components/NoriaSwitch.jsx';
 import MultiDebtAllocationPanel, { createEmptyMultiDebtState } from '../components/MultiDebtAllocationPanel.jsx';
 import {
@@ -30,7 +34,7 @@ import { buildMultiDebtDestination } from '../utils/debtAllocation.js';
 import {
   allocateAmount,
   getCurrencyDecimals,
-  getReceiptAllocationBuckets,
+  getReceiptLineBalance,
   getSharedConsumptionShares,
   roundMoney,
 } from '../utils/moneyAllocation.js';
@@ -60,12 +64,6 @@ const newReceiptPart = (fields = {}) => ({
   manualTargetAmount: '',
   multiDebt: createEmptyMultiDebtState(),
   ...fields,
-});
-
-const newReceiptRemainders = () => ({
-  GROSS: newReceiptPart({ description: 'Mi parte' }),
-  TAXABLE: newReceiptPart({ description: 'Mi parte gravada', taxTreatment: 'TAXABLE' }),
-  EXEMPT: newReceiptPart({ description: 'Mi parte exenta', taxTreatment: 'EXEMPT' }),
 });
 
 const newParticipant = index => ({
@@ -135,67 +133,6 @@ function buildMultiDebtStateFromApps(paymentApps, originApp, remainderExpenseTx,
   });
 }
 
-function ThirdPartyPicker({
-  id,
-  label,
-  inputValue,
-  selectedId,
-  thirdParties,
-  onChange,
-  required = false,
-  hint,
-  allowCreate = true,
-}) {
-  const [creating, setCreating] = useState(false);
-  const normalized = inputValue.trim().toLocaleLowerCase('es');
-  const exactMatch = thirdParties.find(item => item.name.trim().toLocaleLowerCase('es') === normalized);
-  const canCreate = allowCreate && normalized && !exactMatch && !selectedId;
-
-  const handleCreate = async () => {
-    if (!canCreate || creating) return;
-    setCreating(true);
-    try {
-      const duplicate = await db.third_parties.filter(item => (
-        item.name.trim().toLocaleLowerCase('es') === normalized
-      )).first();
-      const personId = duplicate?.id || await db.third_parties.add({ name: inputValue.trim() });
-      onChange(inputValue.trim(), String(personId));
-    } finally {
-      setCreating(false);
-    }
-  };
-
-  return (
-    <FormField label={label} htmlFor={id} hint={hint}>
-      <TextInput
-        id={id}
-        list={`${id}-catalog`}
-        value={inputValue}
-        onChange={event => {
-          const value = event.target.value;
-          const match = thirdParties.find(item => item.name.trim().toLocaleLowerCase('es') === value.trim().toLocaleLowerCase('es'));
-          onChange(value, match ? String(match.id) : '');
-        }}
-        required={required}
-        autoComplete="off"
-      />
-      <datalist id={`${id}-catalog`}>
-        {thirdParties.map(person => <option key={person.id} value={person.name} />)}
-      </datalist>
-      {canCreate && (
-        <button
-          type="button"
-          onClick={handleCreate}
-          disabled={creating}
-          className="mt-2 border border-[#647C78] px-2 py-1.5 font-mono text-[9px] font-bold uppercase tracking-[0.08em] text-[#647C78] disabled:opacity-40"
-        >
-          {creating ? 'Creando…' : `Crear tercero “${inputValue.trim()}”`}
-        </button>
-      )}
-    </FormField>
-  );
-}
-
 function SectionTitle({ children, aside }) {
   return (
     <div className="flex items-center justify-between gap-3 border-b border-[#1A1A1A] pb-2">
@@ -209,7 +146,13 @@ export default function ReceiptSplitScreen({ initialMode = TRANSACTION_GROUP_KIN
   const navigate = useNavigate();
   const { receiptId: editingReceiptId } = useParams();
   const isEditing = Boolean(editingReceiptId);
+  const { state } = useLocation();
+  const draft = readReceiptDraft(state, isEditing || initialMode !== TRANSACTION_GROUP_KINDS.RECEIPT);
   const loadedReceiptRef = useRef(null);
+  const nextReceiptLineKey = useRef(0);
+  const createReceiptLine = fields => newReceiptPart({
+    ...fields, taxTreatment: fields.taxTreatment ?? 'TAXABLE', key: nextReceiptLineKey.current++,
+  });
 
   const accounts = useLiveQuery(() => db.accounts.toArray()) || [];
   const institutions = useLiveQuery(() => db.institutions.toArray()) || [];
@@ -225,21 +168,24 @@ export default function ReceiptSplitScreen({ initialMode = TRANSACTION_GROUP_KIN
   const activeCurrencies = currencies.filter(currency => currency.isActive);
 
   const [mode, setMode] = useState(initialMode);
-  const [date, setDate] = useState(() => new Date().toISOString().slice(0, 10));
-  const [description, setDescription] = useState('');
-  const [paymentMethod, setPaymentMethod] = useState('');
-  const [amountInput, setAmountInput] = useState('');
+  const [date, setDate] = useState(() => draft.date || new Date().toISOString().slice(0, 10));
+  const [description, setDescription] = useState(draft.description ?? '');
+  const [thirdPartyOrigin, setThirdPartyOrigin] = useState(Boolean(draft.thirdPartyPaid));
+  const [payer, setPayer] = useState(draft.payer ?? emptyThirdPartyPayment);
+  const thirdPartyPaid = thirdPartyOrigin && mode === TRANSACTION_GROUP_KINDS.RECEIPT;
+  const [paymentMethod, setPaymentMethod] = useState(draft.paymentMethod ?? '');
+  const [amountInput, setAmountInput] = useState(draft.amount ?? '');
   const [counterpartyName, setCounterpartyName] = useState('');
   const [counterpartyId, setCounterpartyId] = useState('');
 
-  const [invoiceCurrency, setInvoiceCurrency] = useState(baseCurrency);
+  const [invoiceCurrency, setInvoiceCurrency] = useState(draft.invoiceCurrency || baseCurrency);
   const [includeTax, setIncludeTax] = useState(false);
-  const [invoiceTotalInput, setInvoiceTotalInput] = useState('');
+  const [invoiceTotalInput, setInvoiceTotalInput] = useState(draft.invoiceTotal ?? '');
   const [taxableBase, setTaxableBase] = useState('');
   const [exemptBase, setExemptBase] = useState('');
   const [taxAmount, setTaxAmount] = useState('');
   const [receiptParts, setReceiptParts] = useState([]);
-  const [receiptRemainders, setReceiptRemainders] = useState(newReceiptRemainders);
+  const [includesOtherItems, setIncludesOtherItems] = useState(false);
 
   const [splitMethod, setSplitMethod] = useState('EQUAL');
   const [numberPeople, setNumberPeople] = useState(2);
@@ -279,6 +225,10 @@ export default function ReceiptSplitScreen({ initialMode = TRANSACTION_GROUP_KIN
         setDescription(receipt.description || '');
         setPaymentMethod(receipt.instrumentId ? `inst-${receipt.instrumentId}` : `acc-${receipt.accountId}`);
 
+        setThirdPartyOrigin(receipt.paymentOrigin === 'THIRD_PARTY');
+        const payerId = receipt.thirdPartyId;
+        const person = payerId ? await db.third_parties.get(payerId) : null;
+        setPayer({ name: person?.name || '', id: payerId ? String(payerId) : '', currency: receipt.paymentCurrency, equivalent: String(receipt.manualBaseAmount ?? '') });
         const cpId = receipt.counterpartyThirdPartyId || receipt.merchantThirdPartyId;
         if (cpId) {
           const cp = await db.third_parties.get(Number(cpId));
@@ -317,6 +267,9 @@ export default function ReceiptSplitScreen({ initialMode = TRANSACTION_GROUP_KIN
             setInvoiceTotalInput(String(receipt.invoiceTotal ?? receipt.paymentAmount ?? ''));
           }
 
+          const documentCurrency = receipt.invoiceCurrency || receipt.paymentCurrency;
+          const definition = documentCurrency ? await db.currencies.get(documentCurrency) : null;
+          const documentDecimals = getCurrencyDecimals(documentCurrency, definition ? [definition] : []);
           const builtParts = [];
           for (const unit of logicalUnits) {
             const { tx, apps, remainderExpenseTx } = unit;
@@ -347,12 +300,12 @@ export default function ReceiptSplitScreen({ initialMode = TRANSACTION_GROUP_KIN
               if (goalApp.rateSource === 'MANUAL') manualTargetAmount = String(goalApp.targetAmount);
             }
 
-            builtParts.push(newReceiptPart({
+            builtParts.push(createReceiptLine({
               description: tx.description || '',
-              amount: String(roundMoney(partBaseOrGross, 2)),
+              amount: String(roundMoney(partBaseOrGross, documentDecimals)),
               taxTreatment: tx.taxTreatment || 'TAXABLE',
               tagId: tx.tagId ? String(tx.tagId) : '',
-              ownerMode: ownerId ? 'PERSON' : 'SELF',
+              ownerMode: tx.isPayerShare ? 'PAYER' : ownerId ? 'PERSON' : 'SELF',
               ownerName: owner?.name || '',
               ownerThirdPartyId: ownerId ? String(ownerId) : '',
               destinationType,
@@ -362,6 +315,7 @@ export default function ReceiptSplitScreen({ initialMode = TRANSACTION_GROUP_KIN
             }));
           }
           setReceiptParts(builtParts);
+          setIncludesOtherItems(builtParts.some(part => part.ownerMode !== 'SELF'));
         } else if (loadedMode === TRANSACTION_GROUP_KINDS.SHARED_EXPENSE) {
           const tip = Number(receipt.tipAmount) || 0;
           const subtotal = Math.max(0, roundMoney((Number(receipt.paymentAmount) || 0) - tip, 2));
@@ -452,10 +406,11 @@ export default function ReceiptSplitScreen({ initialMode = TRANSACTION_GROUP_KIN
 
   const accountId = getAccountIdFromMethod(paymentMethod, instruments);
   const selectedAccount = activeAccounts.find(account => account.id === accountId);
-  const instrumentId = getInstrumentIdFromMethod(paymentMethod);
+  const paymentCurrency = thirdPartyPaid ? payer.currency : selectedAccount?.currency;
+  const instrumentId = thirdPartyPaid ? null : getInstrumentIdFromMethod(paymentMethod);
   const selectedInstrument = instruments.find(instrument => instrument.id === instrumentId);
   const parsedAmount = Math.max(0, Number(amountInput) || 0);
-  const paymentDecimals = getCurrencyDecimals(selectedAccount?.currency, currencies);
+  const paymentDecimals = getCurrencyDecimals(paymentCurrency, currencies);
   const parsedTipPercentage = Math.max(0, Number(tipPercentage) || 0);
   const tipAmount = mode === TRANSACTION_GROUP_KINDS.SHARED_EXPENSE
     ? roundMoney(parsedAmount * parsedTipPercentage / 100, paymentDecimals)
@@ -474,24 +429,15 @@ export default function ReceiptSplitScreen({ initialMode = TRANSACTION_GROUP_KIN
     : Math.max(0, Number(invoiceTotalInput) || 0);
 
   const invoiceDecimals = getCurrencyDecimals(invoiceCurrency, currencies);
-  const receiptBuckets = useMemo(() => getReceiptAllocationBuckets({
+  const receiptBalance = useMemo(() => getReceiptLineBalance({
     hasTaxBreakdown: includeTax,
     invoiceTotal,
     taxableBase: parsedTaxable,
     exemptBase: parsedExempt,
+    taxAmount: parsedTax,
     parts: receiptParts,
     decimals: invoiceDecimals,
-  }), [includeTax, invoiceTotal, parsedTaxable, parsedExempt, receiptParts, invoiceDecimals]);
-  const automaticReceiptParts = receiptBuckets
-    .filter(bucket => bucket.remaining > 0)
-    .map(bucket => ({
-      ...receiptRemainders[bucket.key],
-      amount: bucket.remaining,
-      taxTreatment: bucket.taxTreatment || receiptRemainders[bucket.key].taxTreatment,
-      automatic: true,
-      bucketKey: bucket.key,
-    }));
-  const effectiveReceiptParts = [...automaticReceiptParts, ...receiptParts];
+  }), [includeTax, invoiceTotal, parsedTaxable, parsedExempt, parsedTax, receiptParts, invoiceDecimals]);
 
   const sharedConsumptionResult = useMemo(() => getSharedConsumptionShares({
     subtotal: parsedAmount,
@@ -517,31 +463,23 @@ export default function ReceiptSplitScreen({ initialMode = TRANSACTION_GROUP_KIN
 
   const receiptPreview = useMemo(() => {
     try {
-      const documentDecimals = getCurrencyDecimals(invoiceCurrency, currencies);
-      const documentAmounts = effectiveReceiptParts.map(part => Math.max(0, Number(part.amount) || 0));
-      let taxes = effectiveReceiptParts.map(() => 0);
-      let gross = documentAmounts;
-      if (includeTax) {
-        const taxableIndexes = effectiveReceiptParts
-          .map((part, index) => part.taxTreatment === 'TAXABLE' ? index : -1)
-          .filter(index => index >= 0);
-        const allocatedTax = allocateAmount(parsedTax, taxableIndexes.map(index => documentAmounts[index]), documentDecimals);
-        taxableIndexes.forEach((partIndex, index) => { taxes[partIndex] = allocatedTax[index]; });
-        gross = documentAmounts.map((amount, index) => amount + taxes[index]);
-      }
-      const paid = allocateAmount(paymentAmount, gross, paymentDecimals);
+      const { taxShares: taxes } = receiptBalance;
+      const gross = receiptParts.map((part, index) => roundMoney(
+        Math.max(0, Number(part.amount) || 0) + taxes[index], invoiceDecimals
+      ));
+      const paid = allocateAmount(paymentAmount, [...gross, receiptBalance.remaining], paymentDecimals).slice(0, gross.length);
       const isDebtPart = part => ['DEBT', 'MULTI_DEBT'].includes(part.destinationType);
-      const hasDebtPart = effectiveReceiptParts.some(isDebtPart);
-      const nonDebtIndexes = effectiveReceiptParts.map((part, idx) => (!isDebtPart(part) ? idx : -1)).filter(idx => idx >= 0);
+      const hasDebtPart = receiptParts.some(isDebtPart);
+      const nonDebtIndexes = receiptParts.map((part, idx) => (!isDebtPart(part) ? idx : -1)).filter(idx => idx >= 0);
       let fees;
       if (feeAmount > 0 && hasDebtPart && nonDebtIndexes.length > 0) {
         const nonDebtFees = allocateAmount(feeAmount, nonDebtIndexes.map(idx => paid[idx]), paymentDecimals);
-        fees = effectiveReceiptParts.map(() => 0);
+        fees = receiptParts.map(() => 0);
         nonDebtIndexes.forEach((partIdx, i) => { fees[partIdx] = nonDebtFees[i]; });
       } else {
         fees = allocateAmount(feeAmount, paid, paymentDecimals);
       }
-      return effectiveReceiptParts.map((part, index) => ({
+      return receiptParts.map((part, index) => ({
         tax: taxes[index],
         gross: gross[index],
         principal: paid[index],
@@ -549,15 +487,16 @@ export default function ReceiptSplitScreen({ initialMode = TRANSACTION_GROUP_KIN
         debit: paid[index] + fees[index],
       }));
     } catch {
-      return effectiveReceiptParts.map(() => ({ tax: 0, gross: 0, principal: 0, fee: 0, debit: 0 }));
+      return receiptParts.map(() => ({ tax: 0, gross: 0, principal: 0, fee: 0, debit: 0 }));
     }
-  }, [effectiveReceiptParts, includeTax, parsedTax, invoiceCurrency, currencies, paymentAmount, paymentDecimals, feeAmount]);
+  }, [receiptParts, receiptBalance, invoiceDecimals, paymentAmount, paymentDecimals, feeAmount]);
 
   const updateReceiptPart = (index, fields) => {
     setReceiptParts(current => current.map((part, position) => position === index ? { ...part, ...fields } : part));
   };
-  const updateReceiptRemainder = (key, fields) => {
-    setReceiptRemainders(current => ({ ...current, [key]: { ...current[key], ...fields } }));
+  const addReceiptLines = (lines = [{}]) => {
+    const added = lines.map(fields => createReceiptLine(fields));
+    setReceiptParts(current => [...current, ...added]);
   };
   const updateParticipant = (index, fields) => {
     setParticipants(current => current.map((person, position) => position === index ? { ...person, ...fields } : person));
@@ -566,7 +505,7 @@ export default function ReceiptSplitScreen({ initialMode = TRANSACTION_GROUP_KIN
   const handleSave = async event => {
     event.preventDefault();
     setError('');
-    if (!selectedAccount) { setError('Selecciona el medio de pago.'); return; }
+    if (!thirdPartyPaid && !selectedAccount) { setError('Selecciona el medio de pago.'); return; }
     if (paymentAmount <= 0) { setError('Indica un monto mayor a cero.'); return; }
     setSaving(true);
     try {
@@ -576,7 +515,8 @@ export default function ReceiptSplitScreen({ initialMode = TRANSACTION_GROUP_KIN
         date,
         description,
         counterpartyThirdPartyId: counterpartyId ? Number(counterpartyId) : null,
-        accountId: selectedAccount.id,
+        accountId: thirdPartyPaid ? null : selectedAccount.id,
+        ...(thirdPartyPaid ? { paymentOrigin: 'THIRD_PARTY', thirdPartyId: Number(payer.id), paymentCurrency, manualBaseAmount: getManualBaseAmount({ amount: paymentAmount, payment: payer, baseCurrency, currencies: currencies }) } : {}),
         instrumentId,
         paymentAmount,
         feeAmount,
@@ -584,7 +524,7 @@ export default function ReceiptSplitScreen({ initialMode = TRANSACTION_GROUP_KIN
 
       if (mode === TRANSACTION_GROUP_KINDS.RECEIPT) {
         if (!invoiceCurrency) throw new Error('Selecciona la moneda del ticket.');
-        const overallocatedBucket = receiptBuckets.find(bucket => bucket.overage > 0);
+        const overallocatedBucket = receiptBalance.buckets.find(bucket => bucket.overage > 0);
         if (overallocatedBucket) {
           const currencyLabel = currencies.find(currency => currency.code === invoiceCurrency)?.symbol || invoiceCurrency;
           const bucketAdjective = overallocatedBucket.key === 'TAXABLE' ? 'gravados' : 'exentos';
@@ -597,7 +537,13 @@ export default function ReceiptSplitScreen({ initialMode = TRANSACTION_GROUP_KIN
             + `Sobran ${currencyLabel} ${formatMoneyForMessage(overallocatedBucket.overage, invoiceDecimals)}; reduce un fragmento o corrige ${bucketLabel}.`
           );
         }
-        parts = effectiveReceiptParts.map((part, index) => {
+        if (!receiptBalance.balanced || receiptParts.length === 0) {
+          throw new Error('Completa el cuadre del ticket antes de guardarlo.');
+        }
+        if (receiptParts.some(part => !Number.isFinite(Number(part.amount)) || roundMoney(Number(part.amount), invoiceDecimals) <= 0)) {
+          throw new Error('Cada línea del ticket debe tener un importe positivo.');
+        }
+        parts = receiptParts.map((part, index) => {
           let destination = null;
           if (part.destinationType === 'MULTI_DEBT') {
             if (!part.ownerThirdPartyId) throw new Error('Selecciona la persona titular de las deudas.');
@@ -605,7 +551,7 @@ export default function ReceiptSplitScreen({ initialMode = TRANSACTION_GROUP_KIN
             destination = buildMultiDebtDestination({
               panelState: part.multiDebt,
               availableAmount: partPrincipal,
-              sourceCurrency: selectedAccount.currency,
+              sourceCurrency: paymentCurrency,
               openDebts: getEffectiveOpenDebts(part.ownerThirdPartyId),
               currencies,
             });
@@ -620,6 +566,7 @@ export default function ReceiptSplitScreen({ initialMode = TRANSACTION_GROUP_KIN
           return {
             description: part.description,
             ...(includeTax ? { baseAmount: Number(part.amount), taxTreatment: part.taxTreatment } : { grossAmount: Number(part.amount) }),
+            isPayerShare: thirdPartyPaid && part.ownerMode === 'PAYER',
             tagId: part.tagId ? Number(part.tagId) : null,
             ownerThirdPartyId: part.ownerMode === 'PERSON' ? Number(part.ownerThirdPartyId) : null,
             destination,
@@ -725,20 +672,39 @@ export default function ReceiptSplitScreen({ initialMode = TRANSACTION_GROUP_KIN
 
             <section className="space-y-4">
               <SectionTitle>Movimiento real</SectionTitle>
-              <PaymentMethodSelector
+              {mode === TRANSACTION_GROUP_KINDS.RECEIPT && (
+                <SegmentedChoice value={thirdPartyPaid ? 'THIRD_PARTY' : 'OWN'}
+                  onChange={value => {
+                    if (isEditing || thirdPartyPaid === (value === 'THIRD_PARTY')) return;
+                    setThirdPartyOrigin(value === 'THIRD_PARTY');
+                    const resetAssignment = part => ({ ...part, ownerMode: 'SELF', ownerThirdPartyId: '', ownerName: '', destinationType: 'NONE', targetId: '' });
+                    setReceiptParts(parts => parts.map(resetAssignment));
+                    setIncludesOtherItems(false);
+                  }}
+                  options={isEditing ? [{ value: thirdPartyPaid ? 'THIRD_PARTY' : 'OWN', label: thirdPartyPaid ? 'Pagado por un tercero' : 'Cuenta propia' }] : [
+                    { value: 'OWN', label: 'Cuenta propia' }, { value: 'THIRD_PARTY', label: 'Pagado por un tercero' },
+                  ]} />
+              )}
+              {thirdPartyPaid ? (
+                <ThirdPartyPaymentFields id="receipt-third-party" value={payer} onChange={setPayer}
+                  thirdParties={thirdParties} baseCurrency={baseCurrency} amount={paymentAmount} currencies={currencies}
+                  needsEquivalent={Boolean(payer.currency && payer.currency !== baseCurrency && invoiceCurrency !== baseCurrency
+                    && !getParityUnitsPerBase(payer.currency, currencies)
+                    && receiptParts.some(part => part.ownerMode !== 'PAYER'))} />
+              ) : <PaymentMethodSelector
                 value={paymentMethod}
                 onChange={event => setPaymentMethod(event.target.value)}
                 activeAccounts={activeAccounts}
                 institutions={institutions}
                 instruments={instruments}
                 required
-              />
+              />}
               <div className="grid grid-cols-2 gap-4">
                 <FormField label="Fecha" htmlFor="group-date">
                   <DateInput id="group-date" value={date} onChange={event => setDate(event.target.value)} required />
                 </FormField>
                 <FormField
-                  label={`${mode === TRANSACTION_GROUP_KINDS.SHARED_EXPENSE ? 'Subtotal' : 'Monto'} (${selectedAccount?.currency || '—'})`}
+                  label={`${mode === TRANSACTION_GROUP_KINDS.SHARED_EXPENSE ? 'Subtotal' : 'Monto'} (${paymentCurrency || '—'})`}
                   htmlFor="group-payment"
                 >
                   <NumberInput id="group-payment" value={amountInput} onChange={event => setAmountInput(event.target.value)} min="0" step="0.01" required />
@@ -751,13 +717,13 @@ export default function ReceiptSplitScreen({ initialMode = TRANSACTION_GROUP_KIN
                   </FormField>
                   <div className="border border-[#1A1A1A]/25 p-3 font-mono text-[10px]">
                     <p>Total con propina</p>
-                    <CurrencyAmount amount={paymentAmount} currencyCode={selectedAccount?.currency} />
+                    <CurrencyAmount amount={paymentAmount} currencyCode={paymentCurrency} />
                   </div>
                 </div>
               )}
               {(feeAmount > 0 || mode === TRANSACTION_GROUP_KINDS.DEBT_DISTRIBUTION) && (
                 <p className="border-l-2 border-[#647C78] pl-3 font-mono text-[10px] leading-relaxed text-noria-muted">
-                  Comisión: <CurrencyAmount amount={feeAmount} currencyCode={selectedAccount?.currency} /> · Débito total: <CurrencyAmount amount={paymentAmount + feeAmount} currencyCode={selectedAccount?.currency} />
+                  Comisión: <CurrencyAmount amount={feeAmount} currencyCode={paymentCurrency} /> · Débito total: <CurrencyAmount amount={paymentAmount + feeAmount} currencyCode={paymentCurrency} />
                   {' · La comisión bancaria no reduce las deudas.'}
                 </p>
               )}
@@ -799,18 +765,21 @@ export default function ReceiptSplitScreen({ initialMode = TRANSACTION_GROUP_KIN
                 setExemptBase={setExemptBase}
                 taxAmount={taxAmount}
                 setTaxAmount={setTaxAmount}
-                invoiceTotal={invoiceTotal}
                 receiptParts={receiptParts}
-                automaticReceiptParts={automaticReceiptParts}
+                receiptBalance={receiptBalance}
+                addReceiptLines={addReceiptLines}
+                amountStep={String(1 / (10 ** invoiceDecimals))}
                 setReceiptParts={setReceiptParts}
                 updateReceiptPart={updateReceiptPart}
-                updateReceiptRemainder={updateReceiptRemainder}
+                includesOtherItems={includesOtherItems}
+                setIncludesOtherItems={setIncludesOtherItems}
                 receiptPreview={receiptPreview}
                 thirdParties={thirdParties}
                 getEffectiveOpenDebts={getEffectiveOpenDebts}
                 goals={goals}
                 tags={tags}
-                selectedAccount={selectedAccount}
+                paymentCurrency={paymentCurrency}
+                thirdPartyPaid={thirdPartyPaid}
               />
             )}
 
@@ -878,7 +847,7 @@ export default function ReceiptSplitScreen({ initialMode = TRANSACTION_GROUP_KIN
   );
 }
 
-function ReceiptFields({
+export function ReceiptFields({
   activeCurrencies,
   currencies,
   invoiceCurrency,
@@ -893,20 +862,25 @@ function ReceiptFields({
   setExemptBase,
   taxAmount,
   setTaxAmount,
-  invoiceTotal,
   receiptParts,
-  automaticReceiptParts,
+  receiptBalance,
+  addReceiptLines,
+  amountStep = '0.01',
   setReceiptParts,
   updateReceiptPart,
-  updateReceiptRemainder,
+  includesOtherItems,
+  setIncludesOtherItems,
   receiptPreview,
   thirdParties,
   getEffectiveOpenDebts,
   goals,
   tags,
-  selectedAccount,
+  paymentCurrency,
+  thirdPartyPaid,
 }) {
   const [expandedPartKeys, setExpandedPartKeys] = useState({});
+  const hasOtherItems = receiptParts.some(part => part.ownerMode !== 'SELF');
+  const ownerLabels = { SELF: 'Mi parte', PAYER: 'Parte de quien pagó', PERSON: 'Otra persona' };
 
   return (
     <>
@@ -925,100 +899,110 @@ function ReceiptFields({
           <NoriaSwitch id="receipt-include-tax" checked={includeTax} onChange={() => setIncludeTax(current => !current)} />
         </div>
         {includeTax ? (
-          <div className="grid grid-cols-3 gap-3">
-            <FormField label="Base gravada" htmlFor="receipt-taxable">
-              <NumberInput id="receipt-taxable" value={taxableBase} onChange={event => setTaxableBase(event.target.value)} min="0" step="0.01" />
+          <div className="grid grid-cols-3 items-end gap-3">
+            <FormField label="Gravado" htmlFor="receipt-taxable">
+              <NumberInput id="receipt-taxable" value={taxableBase} onChange={event => setTaxableBase(event.target.value)} min="0" step={amountStep} />
             </FormField>
-            <FormField label="Base exenta" htmlFor="receipt-exempt">
-              <NumberInput id="receipt-exempt" value={exemptBase} onChange={event => setExemptBase(event.target.value)} min="0" step="0.01" />
+            <FormField label="Exento" htmlFor="receipt-exempt">
+              <NumberInput id="receipt-exempt" value={exemptBase} onChange={event => setExemptBase(event.target.value)} min="0" step={amountStep} />
             </FormField>
-            <FormField label="IVA impreso" htmlFor="receipt-tax">
-              <NumberInput id="receipt-tax" value={taxAmount} onChange={event => setTaxAmount(event.target.value)} min="0" step="0.01" />
+            <FormField label="IVA" htmlFor="receipt-tax">
+              <NumberInput id="receipt-tax" value={taxAmount} onChange={event => setTaxAmount(event.target.value)} min="0" step={amountStep} />
             </FormField>
           </div>
         ) : (
           <FormField label={`Total del ticket (${invoiceCurrency || '—'})`} htmlFor="receipt-total">
-            <NumberInput id="receipt-total" value={invoiceTotalInput} onChange={event => setInvoiceTotalInput(event.target.value)} min="0" step="0.01" required />
+            <NumberInput id="receipt-total" value={invoiceTotalInput} onChange={event => setInvoiceTotalInput(event.target.value)} min="0" step={amountStep} required />
           </FormField>
         )}
-        <div className="flex justify-between border-y border-[rgba(26,26,26,0.16)] py-2.5 font-mono text-[11px]">
-          <span className="uppercase tracking-[0.08em] text-noria-muted">Total del ticket</span>
-          <CurrencyAmount amount={invoiceTotal} currencyCode={invoiceCurrency} className="font-[700]" />
-        </div>
       </section>
 
       <section className="space-y-4">
         <SectionTitle aside={(
-          <button type="button" onClick={() => setReceiptParts(current => [...current, newReceiptPart()])} className="flex items-center gap-1 font-mono text-[10px] uppercase text-[#647C78]">
-            <Plus size={13} /> Agregar parte
+          <button type="button" onClick={() => addReceiptLines()} className="flex items-center gap-1 font-mono text-[10px] uppercase text-[#647C78]">
+            <Plus size={13} /> Agregar línea
           </button>
-        )}>Fragmentos</SectionTitle>
-        {invoiceTotal <= 0 && receiptParts.length === 0 && (
-          <p className="border-l-2 border-[#647C78] pl-3 text-[11px] leading-relaxed text-noria-muted">
-            Ingresa los totales del documento. La app creará “Mi parte” con el monto que quede sin asignar.
-          </p>
+        )}>Líneas del ticket</SectionTitle>
+        <AllocationBalance assigned={receiptBalance.assigned} total={receiptBalance.total}
+          remaining={receiptBalance.remaining} overage={receiptBalance.overage} currency={invoiceCurrency} />
+        {includeTax && (
+          <div className="flex flex-wrap gap-x-3 gap-y-1 font-mono text-[10px] text-noria-muted">
+            {receiptBalance.buckets.filter(bucket => bucket.remaining > 0 || bucket.overage > 0).map(bucket => (
+              <span key={bucket.key}>
+                {bucket.key === 'TAXABLE' ? 'Gravado' : 'Exento'} · {bucket.overage > 0 ? 'Sobra' : 'Falta'}{' '}
+                <CurrencyAmount amount={bucket.overage || bucket.remaining} currencyCode={invoiceCurrency} />
+              </span>
+            ))}
+          </div>
         )}
-        {[...automaticReceiptParts, ...receiptParts].map((part, index) => {
-          const isAutomatic = Boolean(part.automatic);
-          const manualIndex = index - automaticReceiptParts.length;
-          const updatePart = fields => isAutomatic
-            ? updateReceiptRemainder(part.bucketKey, fields)
-            : updateReceiptPart(manualIndex, fields);
+        <div className="flex items-center justify-between gap-3">
+          <label htmlFor="receipt-other-items" className="font-mono text-[10px] font-bold uppercase">
+            Incluye ítems de otra persona
+          </label>
+          <NoriaSwitch id="receipt-other-items" checked={includesOtherItems} disabled={hasOtherItems}
+            onChange={() => setIncludesOtherItems(current => !current)} />
+        </div>
+        {hasOtherItems && (
+          <p className="text-[11px] text-noria-muted">Para apagarlo, cambia las líneas ajenas a Mi parte.</p>
+        )}
+        {receiptParts.map((part, index) => {
+          const updatePart = fields => updateReceiptPart(index, fields);
+          const { owners, canAssignGoal } = getReceiptLineOptions({ thirdPartyPaid, includesOtherItems, ownerMode: part.ownerMode });
           const ownerId = Number(part.ownerThirdPartyId);
           const openDebts = ownerId ? getEffectiveOpenDebts(ownerId) : [];
           const selectedGoal = goals.find(goal => goal.id === Number(part.targetId));
           const partPrincipal = receiptPreview[index]?.principal || 0;
 
-          const partKey = isAutomatic ? `automatic-${part.bucketKey}` : `manual-${manualIndex}`;
-          const hasCustomAssignment = part.ownerMode === 'PERSON' || part.destinationType !== 'NONE';
-          const isExpanded = expandedPartKeys[partKey] !== undefined ? expandedPartKeys[partKey] : hasCustomAssignment;
+          const isExpanded = expandedPartKeys[part.key] ?? (part.destinationType === 'GOAL');
 
           return (
-            <div key={partKey} className={`space-y-3 border bg-transparent p-3.5 ${isAutomatic ? 'border-[#647C78]' : 'border-[#1A1A1A]/30'}`}>
+            <div key={part.key} className="space-y-3 border border-[#1A1A1A]/30 bg-transparent p-3.5">
               <div className="flex items-center justify-between gap-2">
-                <div className="flex items-center gap-2 flex-wrap">
-                  <span className="font-mono text-[10px] font-bold uppercase">
-                    {isAutomatic ? 'Mi parte · restante automático' : `Parte asignada ${manualIndex + 1}`}
-                  </span>
-                  {hasCustomAssignment && (
-                    <span className="border border-[#647C78] bg-transparent text-[#647C78] px-1.5 py-0.5 font-mono text-[9px] uppercase font-bold tracking-wider">
-                      {part.ownerMode === 'PERSON'
-                        ? `${part.destinationType === 'MULTI_DEBT' ? 'Deudas' : 'Tercero'}: ${part.ownerName || 'Otra persona'}`
-                        : (part.destinationType === 'GOAL' ? `Meta: ${selectedGoal?.name || 'Objetivo'}` : 'Asignado')}
-                    </span>
-                  )}
-                </div>
-                {!isAutomatic && (
-                  <button
-                    type="button"
-                    onClick={() => setReceiptParts(current => current.filter((_, position) => position !== manualIndex))}
-                    className="text-[#9F2F2D] hover:opacity-75 transition-opacity"
-                    aria-label={`Eliminar parte asignada ${manualIndex + 1}`}
-                  >
-                    <Trash2 size={13} />
-                  </button>
-                )}
+                <span className="font-mono text-[10px] font-bold uppercase">Línea {index + 1}</span>
+                <button
+                  type="button"
+                  onClick={() => setReceiptParts(current => current.filter(item => item.key !== part.key))}
+                  className="text-[#9F2F2D] hover:opacity-75 transition-opacity"
+                  aria-label={'Eliminar línea ' + (index + 1)}
+                >
+                  <Trash2 size={13} />
+                </button>
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 {includeTax ? (
-                  <div className="grid grid-cols-2 gap-2">
-                    <FormField label={`Base (${invoiceCurrency})`} htmlFor={`part-amount-${index}`} hint={isAutomatic ? 'Restante' : undefined}>
-                      <NumberInput id={`part-amount-${index}`} value={part.amount} onChange={event => updatePart({ amount: event.target.value })} min="0" step="0.01" readOnly={isAutomatic} required />
+                  <div className="grid grid-cols-2 items-end gap-2">
+                    <FormField label="Base" htmlFor={`part-amount-${index}`}>
+                      <NumberInput id={`part-amount-${index}`} value={part.amount} onChange={event => updatePart({ amount: event.target.value })} min={amountStep} step={amountStep} required />
                     </FormField>
-                    <FormField label="Condición fiscal" htmlFor={`part-tax-${index}`}>
-                      <SelectInput id={`part-tax-${index}`} value={part.taxTreatment} onChange={event => updatePart({ taxTreatment: event.target.value })} disabled={isAutomatic}>
+                    <FormField label="Fiscal" htmlFor={`part-tax-${index}`}>
+                      <SelectInput id={`part-tax-${index}`} value={part.taxTreatment} onChange={event => updatePart({ taxTreatment: event.target.value })}>
                         <option value="TAXABLE">Gravado</option>
                         <option value="EXEMPT">Exento</option>
                       </SelectInput>
                     </FormField>
                   </div>
                 ) : (
-                  <FormField label={`Importe (${invoiceCurrency})`} htmlFor={`part-amount-${index}`} hint={isAutomatic ? 'Restante' : undefined}>
-                    <NumberInput id={`part-amount-${index}`} value={part.amount} onChange={event => updatePart({ amount: event.target.value })} min="0" step="0.01" readOnly={isAutomatic} required />
+                  <FormField label={`Importe (${invoiceCurrency})`} htmlFor={`part-amount-${index}`}>
+                    <NumberInput id={`part-amount-${index}`} value={part.amount} onChange={event => updatePart({ amount: event.target.value })} min={amountStep} step={amountStep} required />
                   </FormField>
                 )}
 
+                {owners.length > 0 && (
+                  <FormField label="A quién corresponde" htmlFor={`part-share-${index}`}>
+                    <SelectInput id={`part-share-${index}`} value={part.ownerMode} onChange={event => {
+                      const ownerMode = event.target.value;
+                      updatePart({
+                        ownerMode, ownerName: '', ownerThirdPartyId: '',
+                        destinationType: ownerMode === 'PERSON' ? 'CREATE_RECEIVABLE' : 'NONE',
+                        targetId: '', manualTargetAmount: '', multiDebt: createEmptyMultiDebtState(),
+                        tagId: ownerMode === 'SELF' ? part.tagId : '',
+                      });
+                    }}>
+                      {owners.map(owner => <option key={owner} value={owner}>{ownerLabels[owner]}</option>)}
+                    </SelectInput>
+                  </FormField>
+                )}
                 {part.ownerMode === 'PERSON' ? (
                   <ThirdPartyPicker
                     id={`part-owner-${index}`}
@@ -1034,7 +1018,7 @@ function ReceiptFields({
                     })}
                     required
                   />
-                ) : (
+                ) : part.ownerMode !== 'PAYER' && (
                   <CategorySelect id={`part-tag-${index}`} label="Categoría" value={part.tagId} onChange={value => updatePart({ tagId: value })} tags={tags} kind="EXPENSE" required />
                 )}
               </div>
@@ -1043,41 +1027,18 @@ function ReceiptFields({
                 <TextInput id={`part-description-${index}`} value={part.description} onChange={event => updatePart({ description: event.target.value })} placeholder="Ej. Plomería, víveres..." />
               </FormField>
 
-              <div className="pt-0.5">
+              {canAssignGoal && <div className="pt-0.5">
                 <button
                   type="button"
-                  onClick={() => setExpandedPartKeys(prev => ({ ...prev, [partKey]: !isExpanded }))}
+                  onClick={() => setExpandedPartKeys(prev => ({ ...prev, [part.key]: !isExpanded }))}
                   className="flex items-center gap-1 font-mono text-[10px] uppercase text-[#647C78] hover:underline"
                 >
-                  {isExpanded ? (
-                    <>
-                      <ChevronUp size={12} /> Ocultar opciones de asignación
-                    </>
-                  ) : (
-                    <>
-                      <ChevronDown size={12} /> + Asignar a otra persona o meta / deuda
-                    </>
-                  )}
+                  {isExpanded ? <><ChevronUp size={12} /> Ocultar opciones de objetivo</> : <><ChevronDown size={12} /> Asignar a un objetivo</>}
                 </button>
-              </div>
+              </div>}
 
-              {isExpanded && (
+              {((canAssignGoal && isExpanded) || part.ownerMode === 'PERSON') && (
                 <div className="space-y-3 border-t border-[#1A1A1A]/15 pt-3 animate-fade-in">
-                  <FormField label="Consumido por" htmlFor={`part-owner-mode-${index}`}>
-                    <SelectInput id={`part-owner-mode-${index}`} value={part.ownerMode} disabled={isAutomatic} onChange={event => updatePart({
-                      ownerMode: event.target.value,
-                      ownerName: '',
-                      ownerThirdPartyId: '',
-                      destinationType: event.target.value === 'SELF' ? 'NONE' : 'CREATE_RECEIVABLE',
-                      targetId: '',
-                      multiDebt: createEmptyMultiDebtState(),
-                      tagId: event.target.value === 'SELF' ? part.tagId : '',
-                    })}>
-                      <option value="SELF">Mi consumo</option>
-                      <option value="PERSON">Otra persona</option>
-                    </SelectInput>
-                  </FormField>
-
                   <FormField label="Destino" htmlFor={`part-destination-${index}`}>
                     <SelectInput
                       id={`part-destination-${index}`}
@@ -1089,7 +1050,7 @@ function ReceiptFields({
                       })}
                     >
                       {part.ownerMode === 'SELF' && <option value="NONE">Gasto personal</option>}
-                      {part.ownerMode === 'SELF' && <option value="GOAL">Objetivo de gasto</option>}
+                      {canAssignGoal && <option value="GOAL">Objetivo de gasto</option>}
                       {part.ownerMode === 'PERSON' && <option value="CREATE_RECEIVABLE">Crear deuda por cobrar</option>}
                       {part.ownerMode === 'PERSON' && <option value="MULTI_DEBT">Aplicar a deudas abiertas (FIFO)</option>}
                     </SelectInput>
@@ -1100,7 +1061,7 @@ function ReceiptFields({
                       <MultiDebtAllocationPanel
                         idPrefix={`part-multi-${index}`}
                         availableAmount={partPrincipal}
-                        sourceCurrency={selectedAccount?.currency || invoiceCurrency}
+                        sourceCurrency={paymentCurrency || invoiceCurrency}
                         openDebts={openDebts}
                         value={part.multiDebt}
                         onChange={nextState => updatePart({ multiDebt: nextState })}
@@ -1112,7 +1073,7 @@ function ReceiptFields({
                     )
                   )}
 
-                  {part.destinationType === 'GOAL' && (
+                  {canAssignGoal && part.destinationType === 'GOAL' && (
                     <FormField label="Objetivo" htmlFor={`part-goal-${index}`}>
                       <SelectInput id={`part-goal-${index}`} value={part.targetId} onChange={event => {
                         const goal = goals.find(item => item.id === Number(event.target.value));
@@ -1124,7 +1085,7 @@ function ReceiptFields({
                     </FormField>
                   )}
 
-                  {part.destinationType === 'GOAL' && selectedGoal?.currency && selectedGoal.currency !== selectedAccount?.currency && (
+                  {canAssignGoal && part.destinationType === 'GOAL' && selectedGoal?.currency && selectedGoal.currency !== paymentCurrency && (
                     <FormField label={`Equivalente manual (${selectedGoal.currency})`} htmlFor={`part-equivalent-${index}`} hint="Opcional si FIFO o una paridad pueden resolverlo">
                       <NumberInput id={`part-equivalent-${index}`} value={part.manualTargetAmount} onChange={event => updatePart({ manualTargetAmount: event.target.value })} min="0" step="0.01" />
                     </FormField>
@@ -1136,16 +1097,21 @@ function ReceiptFields({
                 <div className="grid grid-cols-3 gap-2 border-t border-[#1A1A1A]/20 pt-2 font-mono text-[9px]">
                   <span>IVA: <CurrencyAmount amount={receiptPreview[index]?.tax || 0} currencyCode={invoiceCurrency} /></span>
                   <span>Bruto: <CurrencyAmount amount={receiptPreview[index]?.gross || 0} currencyCode={invoiceCurrency} /></span>
-                  <span>Débito: <CurrencyAmount amount={receiptPreview[index]?.debit || 0} currencyCode={selectedAccount?.currency} /></span>
+                  {receiptBalance.balanced && <span>{thirdPartyPaid ? 'Pago:' : 'Débito:'} <CurrencyAmount amount={receiptPreview[index]?.debit || 0} currencyCode={paymentCurrency} /></span>}
                 </div>
-              ) : (selectedAccount?.currency && selectedAccount.currency !== invoiceCurrency ? (
+              ) : (receiptBalance.balanced && paymentCurrency && paymentCurrency !== invoiceCurrency ? (
                 <div className="flex justify-end border-t border-[#1A1A1A]/15 pt-2 font-mono text-[9px] text-noria-muted">
-                  <span>Débito en cuenta: <CurrencyAmount amount={receiptPreview[index]?.debit || 0} currencyCode={selectedAccount?.currency} /></span>
+                  <span>{thirdPartyPaid ? 'Pago:' : 'Débito en cuenta:'} <CurrencyAmount amount={receiptPreview[index]?.debit || 0} currencyCode={paymentCurrency} /></span>
                 </div>
               ) : null)}
             </div>
           );
         })}
+        <button type="button" disabled={receiptBalance.closingLines.length === 0}
+          onClick={() => addReceiptLines(receiptBalance.closingLines)}
+          className="flex items-center gap-1 border border-[#647C78] px-3 py-2 font-mono text-[10px] font-bold uppercase text-[#647C78] disabled:opacity-40">
+          <Plus size={13} aria-hidden="true" /> Cerrar con el restante
+        </button>
       </section>
     </>
   );

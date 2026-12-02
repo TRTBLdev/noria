@@ -586,18 +586,20 @@ export default function SettingsScreen() {
       
       if (!confirm(confirmMsg)) return;
 
-      if (txCount > 0) {
-        await db.transactions.where('thirdPartyId').equals(id).modify({ thirdPartyId: null });
-      }
-      if (debtsCount > 0) {
-        await db.debts.where('thirdPartyId').equals(id).modify({ thirdPartyId: null });
-      }
-
-      await db.third_parties.delete(id);
+      await db.transaction('rw', [db.transactions, db.debts, db.third_parties], async () => {
+        const transactions = () => db.transactions.where('thirdPartyId').equals(id);
+        const debts = () => db.debts.where('thirdPartyId').equals(id);
+        const payerExpense = await transactions().filter(tx => tx.paymentOrigin === 'THIRD_PARTY').first();
+        const payable = await debts().filter(debt => debt.generatedFromThirdPartyExpense).first();
+        if (payerExpense || payable) throw new Error('Este tercero está vinculado a un gasto o ticket que pagó.');
+        await transactions().modify({ thirdPartyId: null });
+        await debts().modify({ thirdPartyId: null });
+        await db.third_parties.delete(id);
+      });
       setMessage('Tercero eliminado');
       setTimeout(() => setMessage(''), 2000);
-    } catch {
-      setError('Error al eliminar tercero');
+    } catch (error) {
+      setError(error.message || 'Error al eliminar tercero');
     }
   };
 

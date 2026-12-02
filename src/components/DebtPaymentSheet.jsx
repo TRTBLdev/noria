@@ -161,6 +161,7 @@ export default function DebtPaymentSheet({
             ? `Cobro${pendingAnchorLabel ? ` ${pendingAnchorLabel}` : ''}: ${debt.description}${note.trim() ? ` — ${note.trim()}` : ''}`
             : `Pago${pendingAnchorLabel ? ` ${pendingAnchorLabel}` : ''}: ${debt.description}${note.trim() ? ` — ${note.trim()}` : ''}`,
           debtId: debt.id,
+          ...(debt.generatedFromThirdPartyExpense ? { isThirdPartyExpenseReimbursement: true } : {}),
           anchorId: pendingAnchor?.id ?? null,
         };
 

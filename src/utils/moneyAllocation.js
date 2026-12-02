@@ -48,6 +48,36 @@ export function getReceiptAllocationBuckets({
   });
 }
 
+export function getReceiptLineBalance(input) {
+  const { parts = [], decimals = 2, hasTaxBreakdown, taxAmount = 0 } = input;
+  const buckets = getReceiptAllocationBuckets(input);
+  const taxable = buckets.find(bucket => bucket.key === 'TAXABLE');
+  const taxableIndexes = parts.flatMap((part, index) => part.taxTreatment === 'TAXABLE' ? [index] : []);
+  const taxShares = parts.map(() => 0);
+  let remainingTax = 0;
+
+  if (hasTaxBreakdown && taxAmount > 0) {
+    const weights = taxableIndexes.map(index => roundMoney(Math.max(0, Number(parts[index].amount) || 0), decimals));
+    weights.push(taxable.remaining);
+    if (weights.some(weight => weight > 0)) {
+      const allocatedTax = allocateAmount(taxAmount, weights, decimals);
+      taxableIndexes.forEach((index, position) => { taxShares[index] = allocatedTax[position]; });
+      remainingTax = allocatedTax.at(-1);
+    } else {
+      remainingTax = taxAmount;
+    }
+  }
+
+  const assigned = roundMoney(buckets.reduce((sum, bucket) => sum + bucket.assigned, 0)
+    + taxShares.reduce((sum, value) => sum + value, 0), decimals);
+  const remaining = roundMoney(buckets.reduce((sum, bucket) => sum + bucket.remaining, 0) + remainingTax, decimals);
+  const overage = roundMoney(buckets.reduce((sum, bucket) => sum + bucket.overage, 0), decimals);
+  const total = roundMoney(buckets.reduce((sum, bucket) => sum + bucket.total, 0) + (hasTaxBreakdown ? taxAmount : 0), decimals);
+  const closingLines = overage > 0 ? [] : buckets.filter(bucket => bucket.remaining > 0)
+    .map(bucket => ({ amount: String(bucket.remaining), taxTreatment: bucket.taxTreatment }));
+  return { buckets, assigned, total, remaining, overage, taxShares, closingLines, balanced: total > 0 && remaining === 0 && overage === 0 };
+}
+
 export function getSharedConsumptionShares({ subtotal, participantAmounts = [], splitMethod, decimals = 2 }) {
   const subtotalUnits = toMinorUnits(Math.max(0, Number(subtotal) || 0), decimals);
   if (splitMethod !== 'MANUAL') {

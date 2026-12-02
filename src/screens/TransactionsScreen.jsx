@@ -1,5 +1,7 @@
 import React from 'react';
 import { useLiveQuery } from 'dexie-react-hooks';
+import { useNavigate } from 'react-router-dom';
+import { openReceiptDraft } from '../utils/receiptDraft.js';
 import { db } from '../db/db.js';
 import Header from '../components/Header.jsx';
 import BottomNav from '../components/BottomNav.jsx';
@@ -8,6 +10,8 @@ import FAB from '../components/FAB.jsx';
 import { deleteTransactionSafely, updateTransactionSafely } from '../db/transactionSafety.js';
 
 export default function TransactionsScreen() {
+  const navigate = useNavigate();
+  const handleDivideReceipt = draft => openReceiptDraft(navigate, draft);
   const accounts = useLiveQuery(() => db.accounts.toArray()) || [];
   const transactions = useLiveQuery(() => db.transactions.toArray()) || [];
   const tags = useLiveQuery(() => db.tags.toArray()) || [];
@@ -28,6 +32,7 @@ export default function TransactionsScreen() {
       await updateTransactionSafely(db, txId, updatedFields);
     } catch (err) {
       alert(err.message || 'Error al actualizar la transaccion');
+      return false;
     }
   };
 
@@ -44,11 +49,12 @@ export default function TransactionsScreen() {
             incomeTypes={incomeTypes}
             onDeleteTransaction={handleDeleteTransaction}
             onUpdateTransaction={handleUpdateTransaction}
+            onDivideReceipt={handleDivideReceipt}
           />
         </section>
       </div>
       <BottomNav />
-      <FAB />
+      <FAB onDivideReceipt={handleDivideReceipt} />
     </div>
   );
 }

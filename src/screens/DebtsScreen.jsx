@@ -1,3 +1,4 @@
+import { unlinkDebtCompensation } from '../db/debtCompensation.js';
 import React, { useState, useMemo, useEffect } from 'react';
 import { useLiveQuery } from 'dexie-react-hooks';
 import { db } from '../db/db.js';
@@ -77,6 +78,7 @@ export default function DebtsScreen() {
             rateSource: application.rateSource,
             note: application.note,
             isLegacy: application.isLegacy,
+            compensationGroupId: application.compensationGroupId,
           };
         });
       const paidAmount = payments.reduce((sum, payment) => sum + payment.amountPaid, 0);
@@ -379,6 +381,8 @@ export default function DebtsScreen() {
 
     try {
       await db.transaction('rw', [db.debts, db.anchors], async () => {
+        const current = await db.debts.get(debtId);
+        if (current?.generatedFromThirdPartyExpense) throw new Error('Elimina la deuda desde su gasto o ticket.');
         await db.anchors.filter(a => a.debtId === debtId).delete();
         await db.debts.delete(debtId);
       });
@@ -470,6 +474,7 @@ export default function DebtsScreen() {
             </div>
             <div className="mt-1 font-mono text-[10px] uppercase tracking-[0.1em] text-noria-muted flex flex-wrap gap-x-3 gap-y-0.5">
               {debt.thirdParty && <span>{debt.thirdParty.name}</span>}
+              {debt.generatedFromThirdPartyExpense && <span>Generada por un gasto</span>}
               {debt.isRecurring && (
                 <span>
                   {debt.debtAnchors.filter(a => a.status === 'PAID').length}/{debt.numberOfInstallments || debt.debtAnchors.length} cuotas
@@ -497,22 +502,24 @@ export default function DebtsScreen() {
           </div>
 
           <div className="flex items-center gap-0.5 shrink-0 self-center">
-            <button
-              type="button"
-              onClick={(e) => { e.stopPropagation(); setEditingDebt(debt); }}
-              className="w-7 h-7 flex items-center justify-center text-noria-muted hover:text-noria-text focus:outline-none"
-              title="Editar deuda"
-            >
-              <Pencil size={13} strokeWidth={1.8} />
-            </button>
-            <button
-              type="button"
-              onClick={(e) => { e.stopPropagation(); handleDeleteDebt(debt.id, debt.description); }}
-              className="w-7 h-7 flex items-center justify-center text-noria-muted hover:text-[#9F2F2D] focus:outline-none"
-              title="Eliminar deuda"
-            >
-              <Trash2 size={13} strokeWidth={1.8} />
-            </button>
+            {!debt.generatedFromThirdPartyExpense && <>
+              <button
+                type="button"
+                onClick={(e) => { e.stopPropagation(); setEditingDebt(debt); }}
+                className="w-7 h-7 flex items-center justify-center text-noria-muted hover:text-noria-text focus:outline-none"
+                title="Editar deuda"
+              >
+                <Pencil size={13} strokeWidth={1.8} />
+              </button>
+              <button
+                type="button"
+                onClick={(e) => { e.stopPropagation(); handleDeleteDebt(debt.id, debt.description); }}
+                className="w-7 h-7 flex items-center justify-center text-noria-muted hover:text-[#9F2F2D] focus:outline-none"
+                title="Eliminar deuda"
+              >
+                <Trash2 size={13} strokeWidth={1.8} />
+              </button>
+            </>}
             <button
               type="button"
               onClick={() => setExpandedDebtId(isExpanded ? null : debt.id)}
@@ -726,17 +733,23 @@ export default function DebtsScreen() {
                                 <p>Sin conversión · pago en {debtCurrency}</p>
                               )}
                             </div>
-                            {payment.transactionId != null && !payment.isLegacy && (
+                            {(payment.compensationGroupId || payment.transactionId != null) && !payment.isLegacy && (
                               <button
                                 type="button"
                                 onClick={async () => {
-                                  if (!confirm('¿Desvincular este pago de la deuda?')) return;
-                                  try { await unlinkTransactionApplication(db, payment.transactionId, { applicationId: payment.id }); }
+                                  const message = payment.compensationGroupId
+                                    ? '¿Revertir la compensación en ambas deudas?'
+                                    : '¿Desvincular este pago de la deuda?';
+                                  if (!confirm(message)) return;
+                                  try {
+                                    if (payment.compensationGroupId) await unlinkDebtCompensation(db, payment.compensationGroupId);
+                                    else await unlinkTransactionApplication(db, payment.transactionId, { applicationId: payment.id });
+                                  }
                                   catch (unlinkError) { alert(unlinkError.message || 'No se pudo desvincular.'); }
                                 }}
                                 className="mt-1 flex items-center gap-1 font-mono text-[8px] uppercase text-[#9F2F2D]"
                               >
-                                <Unlink size={10} /> Desvincular
+                                <Unlink size={10} /> {payment.compensationGroupId ? 'Revertir compensación' : 'Desvincular'}
                               </button>
                             )}
                           </div>

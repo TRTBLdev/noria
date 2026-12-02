@@ -1,4 +1,5 @@
 import { allocateAmount, assertAmountsEqual, distributeLotConsumptions, getCurrencyDecimals, roundMoney } from '../utils/moneyAllocation.js';
+import { assertThirdPartyPayableEditable, saveThirdPartyPayable, thirdPartyBaseAmount, validateThirdPartyPayment } from './thirdPartyExpenses.js';
 import { convertAmountToBase } from '../utils/currency.js';
 import { validateMultiDebtAllocation } from '../utils/debtAllocation.js';
 import { consumeCurrencyLots, parseLotConsumption, restoreCurrencyLots, stringifyLotConsumption } from './currencyLots.js';
@@ -27,7 +28,7 @@ const assertPositive = (value, label) => {
   return number;
 };
 
-function normalizeParts(parts, groupKind, hasTaxBreakdown) {
+function normalizeParts(parts, groupKind, hasTaxBreakdown, thirdPartyPaid) {
   if (!Array.isArray(parts) || parts.length === 0) throw new Error('Agrega al menos un fragmento al movimiento.');
   return parts.map((part, index) => {
     const destination = part.destination?.type === 'NONE' ? null : (part.destination || null);
@@ -75,7 +76,13 @@ function normalizeParts(parts, groupKind, hasTaxBreakdown) {
       }
     }
 
-    const countsAsPersonalExpense = !destination || destination.type === 'GOAL';
+    if (part.isPayerShare && (!thirdPartyPaid || destination || part.ownerThirdPartyId)) {
+      throw new Error('La parte de quien pagó requiere un ticket pagado por un tercero y carece de destino propio.');
+    }
+    if (thirdPartyPaid && (part.ownerThirdPartyId || (destination && destination.type !== 'GOAL'))) {
+      throw new Error('En este ticket asigna cada fragmento a tu parte o a quien pagó.');
+    }
+    const countsAsPersonalExpense = !part.isPayerShare && (!destination || destination.type === 'GOAL');
     if (countsAsPersonalExpense && !part.tagId) {
       throw new Error(`Selecciona una categoría para el fragmento #${index + 1}.`);
     }
@@ -89,27 +96,34 @@ function normalizeParts(parts, groupKind, hasTaxBreakdown) {
   });
 }
 
-async function writeTransactionGroupInTransaction(database, input, { reuseReceiptId = null, preserveCreatedAt = null } = {}) {
+async function writeTransactionGroupInTransaction(database, input, { reuseReceiptId = null, preserveCreatedAt = null, previousPayableId = null } = {}) {
   const groupKind = Object.values(TRANSACTION_GROUP_KINDS).includes(input.groupKind)
     ? input.groupKind
     : TRANSACTION_GROUP_KINDS.RECEIPT;
   const hasTaxBreakdown = groupKind === TRANSACTION_GROUP_KINDS.RECEIPT && input.hasTaxBreakdown !== false;
-  const account = await database.accounts.get(Number(input.accountId));
-  if (!account || account.isArchived) throw new Error('Selecciona una cuenta activa.');
+  const thirdPartyPaid = input.paymentOrigin === 'THIRD_PARTY' || input.thirdPartyId != null;
+  if (thirdPartyPaid && (groupKind !== TRANSACTION_GROUP_KINDS.RECEIPT || input.accountId != null || input.instrumentId || Number(input.feeAmount))) {
+    throw new Error('El ticket pagado por un tercero requiere un origen sin cuenta ni comisión propia.');
+  }
+  const payerId = thirdPartyPaid ? await validateThirdPartyPayment(database, input.thirdPartyId, input.paymentCurrency) : null;
+  const account = thirdPartyPaid ? null : await database.accounts.get(Number(input.accountId));
+  if (!thirdPartyPaid && (!account || account.isArchived)) throw new Error('Selecciona una cuenta activa.');
+  const paymentCurrency = thirdPartyPaid ? input.paymentCurrency : account.currency;
 
   const currencies = await database.currencies.toArray();
   const tags = await database.tags.toArray();
   const baseCurrency = (await database.app_config.get('baseCurrency'))?.value || '';
   const lotCurrency = (await database.app_config.get('lotCurrency'))?.value || '';
-  const paymentDecimals = getCurrencyDecimals(account.currency, currencies);
+  const paymentDecimals = getCurrencyDecimals(paymentCurrency, currencies);
   const invoiceCurrency = groupKind === TRANSACTION_GROUP_KINDS.RECEIPT
-    ? (input.invoiceCurrency || account.currency)
+    ? (input.invoiceCurrency || paymentCurrency)
     : null;
-  const invoiceDecimals = getCurrencyDecimals(invoiceCurrency || account.currency, currencies);
+  const invoiceDecimals = getCurrencyDecimals(invoiceCurrency || paymentCurrency, currencies);
   const paymentAmount = roundMoney(assertPositive(input.paymentAmount, 'El monto del movimiento'), paymentDecimals);
   const feeAmount = roundMoney(Math.max(0, Number(input.feeAmount) || 0), paymentDecimals);
   const paymentTotal = roundMoney(paymentAmount + feeAmount, paymentDecimals);
-  const parts = normalizeParts(input.parts, groupKind, hasTaxBreakdown);
+  const parts = normalizeParts(input.parts, groupKind, hasTaxBreakdown, thirdPartyPaid);
+  if (paymentAmount <= 0) throw new Error('Indica un monto de pago mayor a cero.');
 
   if (input.counterpartyThirdPartyId) {
     const counterparty = await database.third_parties.get(Number(input.counterpartyThirdPartyId));
@@ -166,7 +180,7 @@ async function writeTransactionGroupInTransaction(database, input, { reuseReceip
         'Los fragmentos deben sumar el total del ticket.'
       );
     }
-    if (invoiceCurrency === account.currency) {
+    if (invoiceCurrency === paymentCurrency) {
       assertAmountsEqual(invoiceTotal, paymentAmount, paymentDecimals, 'El monto pagado debe coincidir con el ticket cuando usan la misma moneda.');
     }
     paymentShares = allocateAmount(paymentAmount, invoiceGrossAmounts, paymentDecimals);
@@ -198,7 +212,7 @@ async function writeTransactionGroupInTransaction(database, input, { reuseReceip
     : null;
   const invoiceFeeShares = groupKind === TRANSACTION_GROUP_KINDS.RECEIPT
     ? allocateAmount(
-        invoiceCurrency === account.currency ? feeAmount : feeAmount * invoiceRate,
+        invoiceCurrency === paymentCurrency ? feeAmount : feeAmount * invoiceRate,
         invoiceGrossAmounts,
         invoiceDecimals
       )
@@ -233,7 +247,7 @@ async function writeTransactionGroupInTransaction(database, input, { reuseReceip
 
       const { totalSource, remainder, normalizedAllocations } = validateMultiDebtAllocation({
         availableAmount: principal,
-        sourceCurrency: account.currency,
+        sourceCurrency: paymentCurrency,
         allocations: destination.allocations,
         remainderAction: destination.remainder?.type || '',
         remainderTagId: destination.remainder?.tagId || null,
@@ -316,7 +330,10 @@ async function writeTransactionGroupInTransaction(database, input, { reuseReceip
       }
     } else {
       const tag = tags.find(item => item.id === Number(part.tagId));
-      const countsAsDebtPayment = destination.type === 'DEBT';
+      if (thirdPartyPaid && !part.isPayerShare && (!tag || (tag.kind && tag.kind !== 'EXPENSE'))) {
+        throw new Error('Selecciona una categoría de gasto válida.');
+      }
+      const countsAsDebtPayment = part.isPayerShare || destination.type === 'DEBT';
       executionEntries.push({
         part,
         ownerId: part.ownerThirdPartyId ? Number(part.ownerThirdPartyId) : null,
@@ -337,10 +354,10 @@ async function writeTransactionGroupInTransaction(database, input, { reuseReceip
     }
   }
 
-  let totalBaseAmount = convertAmountToBase(paymentTotal, account.currency, baseCurrency, [], currencies);
+  let totalBaseAmount = convertAmountToBase(paymentTotal, paymentCurrency, baseCurrency, [], currencies);
   let transactionBaseCurrency = totalBaseAmount === null ? null : baseCurrency;
   let lotConsumptions = [];
-  if (account.currency === lotCurrency) {
+  if (account && paymentCurrency === lotCurrency) {
     const consumed = await consumeCurrencyLots(database, {
       accountId: account.id,
       currency: lotCurrency,
@@ -352,7 +369,23 @@ async function writeTransactionGroupInTransaction(database, input, { reuseReceip
   }
 
   const entryAmounts = executionEntries.map(entry => entry.amount);
-  const baseShares = totalBaseAmount === null ? executionEntries.map(() => null) : allocateAmount(totalBaseAmount, entryAmounts, 6);
+  const personalAmount = roundMoney(executionEntries.filter(entry => !entry.part.isPayerShare)
+    .reduce((sum, entry) => sum + entry.amount, 0), paymentDecimals);
+  if (thirdPartyPaid && personalAmount > 0) {
+    totalBaseAmount = thirdPartyBaseAmount({
+      amount: paymentAmount, currency: paymentCurrency, baseCurrency, currencies,
+      documentBaseAmount: invoiceCurrency === baseCurrency ? invoiceTotal : null,
+      manualBaseAmount: input.manualBaseAmount,
+    });
+    transactionBaseCurrency = baseCurrency;
+  }
+  const thirdPartyPayableId = thirdPartyPaid ? await saveThirdPartyPayable(database, previousPayableId, {
+    amount: personalAmount, currency: paymentCurrency, thirdPartyId: payerId,
+    description: input.description?.trim(), date, sourceReceiptId: receiptId,
+  }) : null;
+  const baseWeights = thirdPartyPaid && invoiceCurrency === baseCurrency && paymentCurrency !== baseCurrency
+    ? executionEntries.map(entry => entry.invoiceGrossAmount) : entryAmounts;
+  const baseShares = totalBaseAmount === null ? executionEntries.map(() => null) : allocateAmount(totalBaseAmount, baseWeights, 6);
   const lotsByEntry = distributeLotConsumptions(lotConsumptions, entryAmounts);
 
   await database.receipts.add({
@@ -361,8 +394,9 @@ async function writeTransactionGroupInTransaction(database, input, { reuseReceip
     groupKind,
     date,
     description: input.description?.trim() || 'Movimiento dividido',
-    accountId: account.id,
+    accountId: account?.id ?? null,
     instrumentId: input.instrumentId || null,
+    ...(thirdPartyPaid ? { paymentOrigin: 'THIRD_PARTY', thirdPartyId: payerId, thirdPartyPayableId, manualBaseAmount: input.manualBaseAmount ?? null } : {}),
     counterpartyThirdPartyId: input.counterpartyThirdPartyId ? Number(input.counterpartyThirdPartyId) : null,
     merchantThirdPartyId: input.counterpartyThirdPartyId ? Number(input.counterpartyThirdPartyId) : null,
     hasTaxBreakdown,
@@ -371,7 +405,7 @@ async function writeTransactionGroupInTransaction(database, input, { reuseReceip
     exemptBase,
     taxAmount,
     invoiceTotal,
-    paymentCurrency: account.currency,
+    paymentCurrency,
     paymentAmount,
     tipAmount: Math.max(0, Number(input.tipAmount) || 0),
     feeAmount,
@@ -402,7 +436,7 @@ async function writeTransactionGroupInTransaction(database, input, { reuseReceip
       amount: totalAmount,
       totalAmount,
       paidAmount: 0,
-      currency: account.currency,
+      currency: paymentCurrency,
       status: 'ACTIVE',
       dueDate: null,
       receiptId,
@@ -422,13 +456,14 @@ async function writeTransactionGroupInTransaction(database, input, { reuseReceip
       type: 'OUT',
       amount: entry.amount,
       fee: entry.fee,
-      currency: account.currency,
-      accountId: account.id,
+      currency: paymentCurrency,
+      accountId: account?.id ?? null,
       instrumentId: input.instrumentId || null,
       tagId: entry.tagId,
       pillar: entry.pillar,
       description: entry.description,
-      thirdPartyId: input.counterpartyThirdPartyId ? Number(input.counterpartyThirdPartyId) : null,
+      thirdPartyId: payerId ?? (input.counterpartyThirdPartyId ? Number(input.counterpartyThirdPartyId) : null),
+      ...(thirdPartyPaid ? { paymentOrigin: 'THIRD_PARTY', isPayerShare: Boolean(entry.part.isPayerShare) } : {}),
       beneficiaryThirdPartyId: entry.ownerId ? Number(entry.ownerId) : null,
       isRemainderExpense: entry.isRemainderExpense || false,
       remainderOriginThirdPartyId: entry.remainderOriginThirdPartyId || null,
@@ -507,7 +542,7 @@ async function writeTransactionGroupInTransaction(database, input, { reuseReceip
           amount: entry.remainderReceivable,
           totalAmount: entry.remainderReceivable,
           paidAmount: 0,
-          currency: account.currency,
+          currency: paymentCurrency,
           status: 'ACTIVE',
           dueDate: null,
           receiptId,
@@ -546,7 +581,7 @@ async function writeTransactionGroupInTransaction(database, input, { reuseReceip
     savedTransactions.push(await database.transactions.get(txId));
   }
 
-  await database.accounts.update(account.id, { balance: account.balance - paymentTotal });
+  if (account) await database.accounts.update(account.id, { balance: account.balance - paymentTotal });
   return { receiptId, groupKind, transactions: savedTransactions, paymentTotal };
 }
 
@@ -577,10 +612,13 @@ export function createReceiptExpense(database, input) {
   });
 }
 
-export async function revertReceiptGroupInTransaction(database, receiptId) {
+export async function revertReceiptGroupInTransaction(database, receiptId, { preservePayable = false } = {}) {
   const receipt = await database.receipts.get(receiptId);
   const transactions = await database.transactions.where('receiptId').equals(receiptId).toArray();
   if (!receipt || transactions.length === 0) throw new Error('El grupo ya no existe.');
+
+  await assertThirdPartyPayableEditable(database, receipt.thirdPartyPayableId);
+  if (receipt.thirdPartyPayableId && !preservePayable) await database.debts.delete(receipt.thirdPartyPayableId);
 
   const transactionIds = new Set(transactions.map(transaction => transaction.id));
   const applications = await database.transaction_applications
@@ -635,16 +673,18 @@ export async function revertReceiptGroupInTransaction(database, receiptId) {
     await refreshGoalPeriodInTransaction(database, periodId);
   }
 
-  const account = await database.accounts.get(receipt.accountId);
-  if (!account) throw new Error('La cuenta del movimiento ya no existe.');
-  for (const transaction of transactions) {
-    if (parseLotConsumption(transaction.lotConsumption).length > 0) {
-      await restoreCurrencyLots(database, transaction.lotConsumption);
+  if (receipt.paymentOrigin !== 'THIRD_PARTY') {
+    const account = await database.accounts.get(receipt.accountId);
+    if (!account) throw new Error('La cuenta del movimiento ya no existe.');
+    for (const transaction of transactions) {
+      if (parseLotConsumption(transaction.lotConsumption).length > 0) {
+        await restoreCurrencyLots(database, transaction.lotConsumption);
+      }
     }
-  }
 
-  const debit = transactions.reduce((sum, transaction) => sum + (Number(transaction.amount) || 0), 0);
-  await database.accounts.update(account.id, { balance: account.balance + debit });
+    const debit = transactions.reduce((sum, transaction) => sum + (Number(transaction.amount) || 0), 0);
+    await database.accounts.update(account.id, { balance: account.balance + debit });
+  }
   await database.transactions.bulkDelete(transactions.map(transaction => transaction.id));
   await database.receipts.delete(receiptId);
 
@@ -684,8 +724,14 @@ export async function updateTransactionGroup(database, receiptId, newInput) {
     database.tags,
     database.app_config,
   ], async () => {
-    const previous = await revertReceiptGroupInTransaction(database, receiptId);
+    const receipt = await database.receipts.get(receiptId);
+    const thirdPartyPaid = newInput.paymentOrigin === 'THIRD_PARTY' || newInput.thirdPartyId != null;
+    if (receipt && (receipt.paymentOrigin === 'THIRD_PARTY') !== thirdPartyPaid) {
+      throw new Error('El origen de pago se conserva al editar.');
+    }
+    const previous = await revertReceiptGroupInTransaction(database, receiptId, { preservePayable: true });
     return writeTransactionGroupInTransaction(database, newInput, {
+      previousPayableId: previous.receipt.thirdPartyPayableId,
       reuseReceiptId: receiptId,
       preserveCreatedAt: previous.receipt.createdAt,
     });
@@ -724,7 +770,7 @@ export async function loadTransactionGroupForEdit(database, receiptId) {
 export async function splitExistingTransaction(database, transactionId, parts) {
   const original = await database.transactions.get(transactionId);
   if (!original) throw new Error('La transacción ya no existe.');
-  if (original.type !== 'OUT' || original.receiptId || original.splitGroupId || original.transferId || original.debtId
+  if (original.paymentOrigin === 'THIRD_PARTY' || original.type !== 'OUT' || original.receiptId || original.splitGroupId || original.transferId || original.debtId
     || ['BALANCE_ADJUSTMENT', 'OPENING_BALANCE', 'LOAN_DISBURSEMENT'].includes(original.cashflowKind)) {
     throw new Error('Esta transacción no puede convertirse en split.');
   }

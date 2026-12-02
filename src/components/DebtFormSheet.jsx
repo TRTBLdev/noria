@@ -265,6 +265,8 @@ export default function DebtFormSheet({
         }
 
         if (isEdit) {
+          const current = await db.debts.get(debt.id);
+          if (current?.generatedFromThirdPartyExpense) throw new Error('Edita la deuda desde su gasto o ticket.');
           // Update existing debt
           await db.debts.update(debt.id, {
             description: description.trim(),

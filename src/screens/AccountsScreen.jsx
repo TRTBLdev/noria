@@ -1255,6 +1255,7 @@ Esta acción eliminará todas las aportaciones mensuales programadas (ahorros) v
       await updateTransactionSafely(db, txId, updatedFields);
     } catch (err) {
       alert(err.message || 'Error al actualizar la transacción');
+      return false;
     }
   };
 

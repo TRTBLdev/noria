@@ -123,6 +123,7 @@ export default function TransactionApplicationSheet({
   }, [applications, selectedDebt]);
 
   const compatibleTransactions = transactions.filter(transaction => {
+    if (transaction.paymentOrigin === 'THIRD_PARTY') return false;
     if (appliedTransactionIds.has(String(transaction.id))) return false;
     if (transaction.type?.startsWith('TRANSFER_') || ['BALANCE_ADJUSTMENT', 'OPENING_BALANCE'].includes(transaction.type)) return false;
     if (targetType === 'SPENDING_GOAL') return transaction.type === 'OUT';

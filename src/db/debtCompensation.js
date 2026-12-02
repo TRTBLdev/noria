@@ -1,4 +1,4 @@
-import { refreshDebtInTransaction } from './transactionApplications.js';
+import { getDebtPaidAmountInTransaction, refreshDebtInTransaction } from './transactionApplications.js';
 
 /**
  * Compensate (net out) a receivable debt (COBRAR) with a payable debt (PAGAR)
@@ -43,7 +43,15 @@ export async function compensateDebts(db, {
       throw new Error('Ambas deudas deben pertenecer a la misma persona.');
     }
 
-    const compensationGroupId = `COMP-${Date.now()}`;
+    for (const [debt, amount] of [[receivableDebt, recAmt], [payableDebt, payAmt]]) {
+      const paid = await getDebtPaidAmountInTransaction(db, debt.id);
+      const remaining = Number(debt.totalAmount || debt.amount || 0) - paid;
+      if (['WRITTEN_OFF', 'CANCELLED', 'SETTLED'].includes(debt.status) || amount > remaining + 0.001) {
+        throw new Error('La compensación excede el saldo disponible de una de las deudas.');
+      }
+    }
+
+    const compensationGroupId = `COMP-${Date.now()}-${Math.random().toString(36).slice(2)}`;
     const txDate = date instanceof Date ? date : new Date(date + 'T12:00:00');
 
     // 1. Application for Receivable debt (COBRAR)
@@ -95,5 +103,19 @@ export async function compensateDebts(db, {
       receivableDebtId: recId,
       payableDebtId: payId,
     };
+  });
+}
+
+export function unlinkDebtCompensation(db, compensationGroupId) {
+  return db.transaction('rw', [db.debts, db.transaction_applications, db.anchors], async () => {
+    if (!compensationGroupId) throw new Error('Selecciona una compensación.');
+    const applications = await db.transaction_applications
+      .filter(app => app.compensationGroupId === compensationGroupId).toArray();
+    const ids = new Set(applications.map(app => app.targetId));
+    if (applications.length !== 2 || ids.size !== 2 || applications.some(app => app.kind !== 'DEBT_PAYMENT' || app.targetType !== 'DEBT')) {
+      throw new Error('La compensación no conserva sus dos aplicaciones.');
+    }
+    await db.transaction_applications.bulkDelete(applications.map(app => app.id));
+    for (const id of ids) await refreshDebtInTransaction(db, id);
   });
 }

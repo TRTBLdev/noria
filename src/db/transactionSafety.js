@@ -3,26 +3,41 @@ import {
   parseLotConsumption,
   restoreCurrencyLots,
 } from './currencyLots.js';
+import { assertThirdPartyPayableEditable, saveThirdPartyPayable, thirdPartyBaseAmount, validateThirdPartyPayment } from './thirdPartyExpenses.js';
+import { getCurrencyDecimals, roundMoney } from '../utils/moneyAllocation.js';
 import { convertAmountToBase } from '../utils/currency.js';
 import { unlinkApplicationsInTransaction } from './transactionApplications.js';
 
+async function writeThirdPartyExpense(db, input, original = null) {
+  const { currency, description = '', manualBaseAmount = null } = input;
+  const date = input.date instanceof Date ? input.date : new Date(`${String(input.date).slice(0, 10)}T12:00:00`);
+  const thirdPartyId = await validateThirdPartyPayment(db, input.thirdPartyId, currency);
+  const tag = await db.tags.get(Number(input.tagId));
+  if (!tag || (tag.kind && tag.kind !== 'EXPENSE')) throw new Error('Selecciona una categoría de gasto.');
+  const currencies = await db.currencies.toArray();
+  const baseCurrency = (await db.app_config.get('baseCurrency'))?.value;
+  const amount = roundMoney(Number(input.amount), getCurrencyDecimals(currency, currencies));
+  if (!Number.isFinite(amount) || amount <= 0 || !Number.isFinite(date.getTime())) throw new Error('Revisa el monto y la fecha.');
+  const baseAmount = thirdPartyBaseAmount({ amount, currency, baseCurrency, currencies, manualBaseAmount });
+  const fields = {
+    type: 'OUT', cashflowKind: 'EXPENSE', paymentOrigin: 'THIRD_PARTY', accountId: null, instrumentId: null,
+    thirdPartyId, currency, amount, description, date, tagId: tag.id, pillar: tag.pillar || 'NEED',
+    baseAmount, baseCurrency, manualBaseAmount,
+  };
+  const id = original?.id ?? await db.transactions.add(fields);
+  const thirdPartyPayableId = await saveThirdPartyPayable(db, original?.thirdPartyPayableId, { amount, currency, thirdPartyId, description, date, sourceTransactionId: id });
+  await db.transactions.update(id, { ...fields, thirdPartyPayableId });
+  return { ...fields, id, thirdPartyPayableId };
+}
+
+
+export function createThirdPartyExpense(db, input) {
+  return db.transaction('rw', [db.transactions, db.debts, db.tags, db.third_parties, db.currencies, db.app_config],
+    () => writeThirdPartyExpense(db, input));
+}
+
 export async function deleteTransactionSafely(db, transaction) {
   const lotCurrency = (await db.app_config.get('lotCurrency'))?.value || '';
-  const applications = await db.transaction_applications.where('transactionId').equals(transaction.id).toArray();
-  if (applications.some(item => item.isLegacy)) {
-    throw new Error('Este vínculo heredado no puede eliminarse de forma segura.');
-  }
-  if (transaction.receiptId) throw new Error('Los fragmentos de una factura deben revertirse como un grupo completo.');
-  if (transaction.debtId && applications.length === 0) {
-    throw new Error('Los movimientos de deuda deben revertirse desde la pestaña Deudas.');
-  }
-  if (transaction.splitGroupId) {
-    throw new Error('Los movimientos divididos deben revertirse como un grupo completo.');
-  }
-  if (transaction.type === 'OPENING_BALANCE') {
-    throw new Error('El saldo inicial no se elimina como una transacción normal.');
-  }
-
   await db.transaction('rw', [
     db.accounts,
     db.transactions,
@@ -33,6 +48,30 @@ export async function deleteTransactionSafely(db, transaction) {
     db.spending_goals,
     db.spending_goal_periods,
   ], async () => {
+    transaction = await db.transactions.get(transaction.id);
+    if (!transaction) throw new Error('La transacción ya no existe.');
+    if (transaction.paymentOrigin === 'THIRD_PARTY') {
+      if (transaction.receiptId) throw new Error('Los fragmentos de una factura deben revertirse como un grupo completo.');
+      await assertThirdPartyPayableEditable(db, transaction.thirdPartyPayableId);
+      if (transaction.thirdPartyPayableId) await db.debts.delete(transaction.thirdPartyPayableId);
+      await db.transactions.delete(transaction.id);
+      return;
+    }
+    const applications = await db.transaction_applications.where('transactionId').equals(transaction.id).toArray();
+    if (applications.some(item => item.isLegacy)) {
+      throw new Error('Este vínculo heredado no puede eliminarse de forma segura.');
+    }
+    if (transaction.receiptId) throw new Error('Los fragmentos de una factura deben revertirse como un grupo completo.');
+    if (transaction.debtId && applications.length === 0) {
+      throw new Error('Los movimientos de deuda deben revertirse desde la pestaña Deudas.');
+    }
+    if (transaction.splitGroupId) {
+      throw new Error('Los movimientos divididos deben revertirse como un grupo completo.');
+    }
+    if (transaction.type === 'OPENING_BALANCE') {
+      throw new Error('El saldo inicial no se elimina como una transacción normal.');
+    }
+
     if (applications.length > 0) {
       await unlinkApplicationsInTransaction(db, transaction.id);
     }
@@ -115,9 +154,16 @@ export async function deleteTransactionSafely(db, transaction) {
 export async function updateTransactionSafely(db, transactionId, updatedFields) {
   const lotCurrency = (await db.app_config.get('lotCurrency'))?.value || '';
   const baseCurrency = (await db.app_config.get('baseCurrency'))?.value || '';
-  const applicationCount = await db.transaction_applications.where('transactionId').equals(transactionId).count();
-  await db.transaction('rw', [db.accounts, db.transactions, db.currencies], async () => {
+  await db.transaction('rw', [db.accounts, db.transactions, db.currencies, db.debts, db.third_parties, db.tags, db.app_config, db.transaction_applications], async () => {
     const original = await db.transactions.get(transactionId);
+    if (original?.paymentOrigin === 'THIRD_PARTY') {
+      if (original.receiptId) throw new Error('Edita el ticket completo.');
+      await assertThirdPartyPayableEditable(db, original.thirdPartyPayableId);
+      const { amount, currency, thirdPartyId, description, date, tagId, manualBaseAmount } = { ...original, ...updatedFields };
+      await writeThirdPartyExpense(db, { amount, currency, thirdPartyId, description, date, tagId, manualBaseAmount }, original);
+      return;
+    }
+    const applicationCount = await db.transaction_applications.where('transactionId').equals(transactionId).count();
     if (applicationCount > 0 && updatedFields.amount !== undefined && updatedFields.amount !== original?.amount) {
       throw new Error('Desvincula la transacción antes de cambiar su monto.');
     }
