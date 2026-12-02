@@ -13,11 +13,16 @@ import IncomeTypeIcon from './IncomeTypeIcon.jsx';
 import { DateInput, FormActions, FormField, FormSheet, NumberInput, SegmentedChoice, TextInput } from './FormSystem.jsx';
 import { formatAmountWithSymbol, formatCurrency } from '../utils/format.js';
 import CurrencyAmount from './CurrencyAmount.jsx';
+import OperationFeeFields, { selectedFeeConfig } from './OperationFeeFields.jsx';
+import { EXPENSE_FEE_TAG_KEY } from '../db/operationFees.js';
 import TransactionApplicationSheet from './TransactionApplicationSheet.jsx';
 import { deleteReceiptGroup, splitExistingTransaction } from '../db/receipts.js';
 import { getImplicitRate, unlinkTransactionApplication } from '../db/transactionApplications.js';
 
 export function getTransactionActionAvailability(transaction, applicationsInput) {
+  if (transaction?.isOperationFee || transaction?.isTransferFee) {
+    return { edit: false, link: false, editLinks: false, unlink: false, split: false, delete: false };
+  }
   const type = String(transaction?.type || '');
   const isAdjustment = type === 'BALANCE_ADJUSTMENT';
   const isTransfer = type.startsWith('TRANSFER_');
@@ -83,6 +88,9 @@ export default function TransactionsSection({
   const [editPayer, setEditPayer] = useState(emptyThirdPartyPayment);
   const baseCurrency = useLiveQuery(() => db.app_config.get('baseCurrency'))?.value;
   const [editAmount, setEditAmount] = useState('');
+  const [editFeeConfig, setEditFeeConfig] = useState(null);
+  const rememberedFeeTag = useLiveQuery(() => db.app_config.get(EXPENSE_FEE_TAG_KEY))?.value;
+  const editOperationFee = editFeeConfig ? selectedFeeConfig(editFeeConfig, rememberedFeeTag, tags) : null;
   const [editPillar, setEditPillar] = useState('');
   const [editTagId, setEditTagId] = useState('');
   const [editDate, setEditDate] = useState('');
@@ -206,6 +214,7 @@ export default function TransactionsSection({
 
   const handleStartEdit = (tx) => {
     setEditingTx(tx);
+    setEditFeeConfig(tx.feePolicy ? { ...tx.feePolicy, manual: tx.feePolicy.manual || '' } : null);
     if (tx.paymentOrigin === 'THIRD_PARTY') {
       setEditPayer({ name: thirdParties.find(person => person.id === tx.thirdPartyId)?.name || '', id: String(tx.thirdPartyId), currency: tx.currency, equivalent: String(tx.manualBaseAmount ?? '') });
     }
@@ -225,6 +234,7 @@ export default function TransactionsSection({
     if (isNaN(amt) || amt <= 0) { alert('Monto inválido'); return; }
 
     const saved = await onUpdateTransaction(editingTx.id, {
+      ...(editOperationFee ? { feeConfig: editOperationFee } : {}),
       ...(editingTx.paymentOrigin === 'THIRD_PARTY' ? { thirdPartyId: editPayer.id, currency: editPayer.currency, manualBaseAmount: getManualBaseAmount({ amount: amt, payment: editPayer, baseCurrency, currencies: dbCurrencies }) } : {}),
       description: editDesc.trim(),
       amount: amt,
@@ -504,6 +514,7 @@ export default function TransactionsSection({
   const renderReceiptGroup = receiptId => {
     const receipt = receipts.find(item => item.id === receiptId);
     const fragments = transactions.filter(transaction => transaction.receiptId === receiptId);
+    const documentPartCount = fragments.filter(tx => !tx.isOperationFee).length;
     if (!receipt || fragments.length === 0) return null;
     const expanded = expandedReceipts.has(receiptId);
     const payerName = thirdParties.find(person => person.id === receipt.thirdPartyId)?.name;
@@ -541,7 +552,7 @@ export default function TransactionsSection({
               </span>
             </div>
             <p className="mt-0.5 text-[10px] text-noria-muted uppercase tracking-[0.1em] font-mono truncate">
-              {accountName} · {fragments.length} {fragments.length === 1 ? 'fragmento' : 'fragmentos'}
+              {accountName} · {documentPartCount} {documentPartCount === 1 ? 'fragmento' : 'fragmentos'}
               {hasDocument && receipt.invoiceCurrency !== receipt.paymentCurrency ? ` · Ticket ${Number(receipt.invoiceTotal).toFixed(2)} ${receipt.invoiceCurrency}` : ''}
               {Number(receipt.feeAmount) > 0 ? ` · Comisión ${Number(receipt.feeAmount).toFixed(2)} ${receipt.paymentCurrency}` : ''}
             </p>
@@ -646,7 +657,7 @@ export default function TransactionsSection({
   };
 
   const renderTransferGroup = item => {
-    const { transferId, outLeg, inLeg } = item;
+    const { transferId, outLeg, inLeg, fee } = item;
     const expanded = expandedTransfers.has(transferId);
     const fromAccount = accounts.find(a => a.id === outLeg.accountId);
     const toAccount = accounts.find(a => a.id === inLeg.accountId);
@@ -684,6 +695,7 @@ export default function TransactionsSection({
             </div>
             <p className="mt-0.5 text-[10px] text-noria-muted uppercase tracking-[0.1em] font-mono truncate">
               {subtitle || `${fromAccount?.currency || ''} → ${toAccount?.currency || ''}`}
+              {fee && ' · Comisión ' + formatTransactionAmount(fee.amount, fee.currency)}
             </p>
           </button>
 
@@ -752,6 +764,7 @@ export default function TransactionsSection({
           <div className="divide-y divide-[#1A1A1A]/10 border-t border-[#1A1A1A]/15 pl-4 pr-1 bg-[#1A1A1A]/[0.02] animate-fade-in">
             {renderRow(outLeg)}
             {renderRow(inLeg)}
+            {fee && renderRow(fee)}
           </div>
         )}
       </div>
@@ -763,6 +776,10 @@ export default function TransactionsSection({
     const seenTransfers = new Set();
     const result = [];
     for (const transaction of items) {
+      if (filterType === 'OUT' && (transaction.isOperationFee || transaction.isTransferFee)) {
+        result.push({ type: 'TRANSACTION', transaction });
+        continue;
+      }
       if (transaction.receiptId) {
         if (!seenReceipts.has(transaction.receiptId)) {
           seenReceipts.add(transaction.receiptId);
@@ -777,7 +794,7 @@ export default function TransactionsSection({
           const outLeg = legs.find(tx => tx.type === 'TRANSFER_OUT');
           const inLeg = legs.find(tx => tx.type === 'TRANSFER_IN');
           if (outLeg && inLeg) {
-            result.push({ type: 'TRANSFER_GROUP', transferId: transaction.transferId, outLeg, inLeg });
+            result.push({ type: 'TRANSFER_GROUP', transferId: transaction.transferId, outLeg, inLeg, fee: legs.find(tx => tx.isTransferFee) });
           } else {
             result.push({ type: 'TRANSACTION', transaction });
           }
@@ -984,11 +1001,11 @@ export default function TransactionsSection({
                     inputMode="decimal"
                     value={editAmount}
                     onChange={e => setEditAmount(e.target.value)}
-                    disabled={editingTx.paymentOrigin !== 'THIRD_PARTY' && editingTx.currency === lotCurrency}
+                    disabled={!editFeeConfig && editingTx.paymentOrigin !== 'THIRD_PARTY' && editingTx.currency === lotCurrency}
                     className="muji-input disabled:opacity-60"
                     required
                   />
-                  {editingTx.paymentOrigin !== 'THIRD_PARTY' && editingTx.currency === lotCurrency && (
+                  {!editFeeConfig && editingTx.paymentOrigin !== 'THIRD_PARTY' && editingTx.currency === lotCurrency && (
                     <p className="mt-1 text-[9px] text-noria-muted">Para cambiar el monto {lotCurrency}, elimina y registra nuevamente.</p>
                   )}
                 </div>
@@ -1027,6 +1044,10 @@ export default function TransactionsSection({
                 </div>
               )}
 
+              {editFeeConfig && (
+                <OperationFeeFields id="edit-expense-fee" amount={editAmount} currency={editingTx.currency}
+                  currencies={dbCurrencies} tariff={editingTx.feePolicy} value={editOperationFee} onChange={setEditFeeConfig} tags={tags} />
+              )}
               {editingTx.paymentOrigin === 'THIRD_PARTY' && (
                 <ThirdPartyPaymentFields id="edit-third-party" value={editPayer} onChange={setEditPayer}
                   thirdParties={thirdParties} baseCurrency={baseCurrency} amount={editAmount} currencies={dbCurrencies}

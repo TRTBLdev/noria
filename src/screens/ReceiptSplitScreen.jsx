@@ -7,6 +7,8 @@ import { Plus, Trash2, ChevronDown, ChevronUp } from 'lucide-react';
 import { db } from '../db/db.js';
 import Header from '../components/Header.jsx';
 import BottomNav from '../components/BottomNav.jsx';
+import OperationFeeFields, { emptyFeeConfig, selectedFeeConfig } from '../components/OperationFeeFields.jsx';
+import { EXPENSE_FEE_TAG_KEY } from '../db/operationFees.js';
 import PaymentMethodSelector from '../components/PaymentMethodSelector.jsx';
 import CategorySelect from '../components/CategorySelect.jsx';
 import CurrencyAmount from '../components/CurrencyAmount.jsx';
@@ -174,6 +176,11 @@ export default function ReceiptSplitScreen({ initialMode = TRANSACTION_GROUP_KIN
   const [payer, setPayer] = useState(draft.payer ?? emptyThirdPartyPayment);
   const thirdPartyPaid = thirdPartyOrigin && mode === TRANSACTION_GROUP_KINDS.RECEIPT;
   const [paymentMethod, setPaymentMethod] = useState(draft.paymentMethod ?? '');
+  const [feeConfig, setFeeConfig] = useState(draft.feeConfig ?? emptyFeeConfig);
+  const [historicalFeePolicy, setHistoricalFeePolicy] = useState(null);
+  const [legacyEmbeddedFee, setLegacyEmbeddedFee] = useState(null);
+  const rememberedFeeTag = useLiveQuery(() => db.app_config.get(EXPENSE_FEE_TAG_KEY))?.value;
+  const operationFee = selectedFeeConfig(feeConfig, rememberedFeeTag, tags);
   const [amountInput, setAmountInput] = useState(draft.amount ?? '');
   const [counterpartyName, setCounterpartyName] = useState('');
   const [counterpartyId, setCounterpartyId] = useState('');
@@ -225,6 +232,9 @@ export default function ReceiptSplitScreen({ initialMode = TRANSACTION_GROUP_KIN
         setDescription(receipt.description || '');
         setPaymentMethod(receipt.instrumentId ? `inst-${receipt.instrumentId}` : `acc-${receipt.accountId}`);
 
+        setHistoricalFeePolicy(receipt.feePolicy ?? null);
+        setFeeConfig(receipt.feePolicy ? { ...receipt.feePolicy, manual: receipt.feePolicy.manual || '' } : emptyFeeConfig);
+        setLegacyEmbeddedFee(!receipt.feePolicy && Number(receipt.feeAmount) > 0 ? Number(receipt.feeAmount) : null);
         setThirdPartyOrigin(receipt.paymentOrigin === 'THIRD_PARTY');
         const payerId = receipt.thirdPartyId;
         const person = payerId ? await db.third_parties.get(payerId) : null;
@@ -416,7 +426,10 @@ export default function ReceiptSplitScreen({ initialMode = TRANSACTION_GROUP_KIN
     ? roundMoney(parsedAmount * parsedTipPercentage / 100, paymentDecimals)
     : 0;
   const paymentAmount = roundMoney(parsedAmount + tipAmount, paymentDecimals);
-  const feeAmount = roundMoney(selectedInstrument
+  const separateFee = !thirdPartyPaid && legacyEmbeddedFee === null
+    && (mode === TRANSACTION_GROUP_KINDS.RECEIPT || historicalFeePolicy != null);
+  const feeTariff = historicalFeePolicy?.instrumentId === instrumentId ? historicalFeePolicy : selectedInstrument;
+  const feeAmount = thirdPartyPaid || separateFee ? 0 : legacyEmbeddedFee ?? roundMoney(selectedInstrument
     ? (paymentAmount * (Number(selectedInstrument.feePercentage) || 0) / 100) + (Number(selectedInstrument.feeFixed) || 0)
     : 0, paymentDecimals);
   const tolerance = 0.5 / (10 ** paymentDecimals);
@@ -520,6 +533,7 @@ export default function ReceiptSplitScreen({ initialMode = TRANSACTION_GROUP_KIN
         instrumentId,
         paymentAmount,
         feeAmount,
+        ...(separateFee ? { feeConfig: operationFee } : {}),
       };
 
       if (mode === TRANSACTION_GROUP_KINDS.RECEIPT) {
@@ -693,7 +707,15 @@ export default function ReceiptSplitScreen({ initialMode = TRANSACTION_GROUP_KIN
                     && receiptParts.some(part => part.ownerMode !== 'PAYER'))} />
               ) : <PaymentMethodSelector
                 value={paymentMethod}
-                onChange={event => setPaymentMethod(event.target.value)}
+                onChange={event => {
+                  const method = event.target.value;
+                  const nextAccountId = getAccountIdFromMethod(method, instruments);
+                  const nextCurrency = activeAccounts.find(account => account.id === nextAccountId)?.currency;
+                  setFeeConfig(current => ({
+                    ...current, automatic: true, manual: nextCurrency === paymentCurrency ? current.manual : '',
+                  }));
+                  setPaymentMethod(method);
+                }}
                 activeAccounts={activeAccounts}
                 institutions={institutions}
                 instruments={instruments}
@@ -707,7 +729,7 @@ export default function ReceiptSplitScreen({ initialMode = TRANSACTION_GROUP_KIN
                   label={`${mode === TRANSACTION_GROUP_KINDS.SHARED_EXPENSE ? 'Subtotal' : 'Monto'} (${paymentCurrency || '—'})`}
                   htmlFor="group-payment"
                 >
-                  <NumberInput id="group-payment" value={amountInput} onChange={event => setAmountInput(event.target.value)} min="0" step="0.01" required />
+                  <NumberInput id="group-payment" value={amountInput} onChange={event => setAmountInput(event.target.value)} min="0" step={1 / 10 ** paymentDecimals} required />
                 </FormField>
               </div>
               {mode === TRANSACTION_GROUP_KINDS.SHARED_EXPENSE && (
@@ -721,7 +743,11 @@ export default function ReceiptSplitScreen({ initialMode = TRANSACTION_GROUP_KIN
                   </div>
                 </div>
               )}
-              {(feeAmount > 0 || mode === TRANSACTION_GROUP_KINDS.DEBT_DISTRIBUTION) && (
+              {separateFee && (
+                <OperationFeeFields id="receipt-fee" amount={paymentAmount} currency={selectedAccount?.currency}
+                  currencies={currencies} tariff={feeTariff} value={operationFee} onChange={setFeeConfig} tags={tags} />
+              )}
+              {!separateFee && (feeAmount > 0 || mode === TRANSACTION_GROUP_KINDS.DEBT_DISTRIBUTION) && (
                 <p className="border-l-2 border-[#647C78] pl-3 font-mono text-[10px] leading-relaxed text-noria-muted">
                   Comisión: <CurrencyAmount amount={feeAmount} currencyCode={paymentCurrency} /> · Débito total: <CurrencyAmount amount={paymentAmount + feeAmount} currencyCode={paymentCurrency} />
                   {' · La comisión bancaria no reduce las deudas.'}

@@ -24,12 +24,17 @@ export async function getActiveCurrencyLots(db, accountId, currency) {
   return lots.sort((a, b) => new Date(a.date) - new Date(b.date) || a.id - b.id);
 }
 
-export async function consumeCurrencyLots(db, { accountId, currency, amount }) {
+export async function consumeCurrencyLots(db, { accountId, currency, amount, throughDate }) {
   assertPositiveNumber(amount, 'El monto a consumir');
   if (!currency) throw new Error('La divisa de lotes no está configurada.');
-  const lots = await getActiveCurrencyLots(db, accountId, currency);
+  const epsilon = throughDate ? 1e-8 : EPSILON;
+  const end = throughDate ? new Date(throughDate).setHours(23, 59, 59, 999) : null;
+  const lots = end === null ? await getActiveCurrencyLots(db, accountId, currency)
+    : (await db.lots.where('currency').equals(currency)
+      .filter(lot => lot.accountId === accountId && lot.remainingAmount > epsilon && new Date(lot.date).getTime() <= end)
+      .toArray()).sort((a, b) => new Date(a.date) - new Date(b.date) || a.id - b.id);
   const available = lots.reduce((sum, lot) => sum + lot.remainingAmount, 0);
-  if (available + EPSILON < amount) {
+  if (available + epsilon < amount) {
     throw new Error(`Los lotes no concilian. Requerido: ${amount.toFixed(2)} ${currency}; disponible: ${available.toFixed(2)} ${currency}.`);
   }
 
@@ -38,7 +43,7 @@ export async function consumeCurrencyLots(db, { accountId, currency, amount }) {
   let baseCurrency = null;
   const consumptions = [];
   for (const lot of lots) {
-    if (pending <= EPSILON) break;
+    if (pending <= epsilon) break;
     if (!Number.isFinite(lot.remainingCostAmount) || lot.remainingCostAmount < 0 || !lot.costCurrency) {
       throw new Error(`El lote #${lot.id} no conserva un costo base válido.`);
     }
@@ -57,7 +62,7 @@ export async function consumeCurrencyLots(db, { accountId, currency, amount }) {
     await db.lots.update(lot.id, {
       remainingAmount,
       remainingCostAmount,
-      status: remainingAmount <= EPSILON ? 'EXHAUSTED' : 'ACTIVE',
+      status: remainingAmount <= epsilon ? 'EXHAUSTED' : 'ACTIVE',
     });
   }
   return { consumptions, baseAmount: Number(baseAmount.toFixed(6)), baseCurrency };
@@ -99,11 +104,11 @@ export async function createCurrencyLot(db, {
   });
 }
 
-export async function deleteUnconsumedCurrencyLots(db, transactionId) {
+export async function deleteUnconsumedCurrencyLots(db, transactionId, { epsilon = EPSILON } = {}) {
   const lots = await db.lots.where('transactionId').equals(transactionId).toArray();
   for (const lot of lots) {
-    if (Math.abs(lot.remainingAmount - lot.amount) > EPSILON
-      || Math.abs(lot.remainingCostAmount - lot.costAmount) > EPSILON) {
+    if (Math.abs(lot.remainingAmount - lot.amount) > epsilon
+      || Math.abs(lot.remainingCostAmount - lot.costAmount) > epsilon) {
       throw new Error(`El lote #${lot.id} ya fue consumido. No se puede borrar su operación de origen.`);
     }
   }

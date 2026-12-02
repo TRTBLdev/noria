@@ -11,7 +11,11 @@ import { getManualBaseAmount, getParityUnitsPerBase } from '../utils/currency.js
 import CategorySelect from './CategorySelect.jsx';
 import IncomeTypeSelect from './IncomeTypeSelect.jsx';
 import { getIncomeType } from './IncomeTypeIcon.jsx';
-import { consumeCurrencyLots, createCurrencyLot, stringifyLotConsumption } from '../db/currencyLots.js';
+import { createCurrencyLot } from '../db/currencyLots.js';
+import { EXPENSE_FEE_TAG_KEY, TRANSFER_FEE_TAG_KEY, registerOwnExpense, registerOwnTransfer } from '../db/operationFees.js';
+import { getCurrencyDecimals } from '../utils/moneyAllocation.js';
+import OperationFeeFields, { emptyFeeConfig, selectedFeeConfig } from './OperationFeeFields.jsx';
+import PaymentMethodSelector from './PaymentMethodSelector.jsx';
 import { formatAmountWithSymbol } from '../utils/format.js';
 import { convertAmountToBase } from '../utils/currency.js';
 
@@ -107,6 +111,11 @@ export default function FAB({ onDivideReceipt } = {}) {
   const [payer, setPayer] = useState(emptyThirdPartyPayment);
   const thirdPartyPaid = activeForm === 'GASTO' && thirdPartyOrigin;
   const [selectedPaymentMethod, setSelectedPaymentMethod] = useState('');
+  const [transferPaymentMethod, setTransferPaymentMethod] = useState('');
+  const [feeConfig, setFeeConfig] = useState(emptyFeeConfig);
+  const feePreferenceKey = activeForm === 'TRANSFERENCIA' ? TRANSFER_FEE_TAG_KEY : EXPENSE_FEE_TAG_KEY;
+  const rememberedFeeTag = useLiveQuery(() => db.app_config.get(feePreferenceKey), [feePreferenceKey])?.value;
+  const operationFee = selectedFeeConfig(feeConfig, rememberedFeeTag, tags);
 
   const accountGroups = useMemo(
     () => groupAccountsByInstitution(activeAccounts, institutions),
@@ -212,6 +221,12 @@ export default function FAB({ onDivideReceipt } = {}) {
 
   const selectedAccount = accounts.find(a => a.id.toString() === accountId);
   const selectedAccountCurrency = selectedAccount?.currency || baseCurrency;
+  const transferTarget = activeAccounts.find(account => String(account.id) === toAccountId);
+  const sameTransferCurrency = !!selectedAccount && selectedAccount.currency === transferTarget?.currency;
+  const transferMethod = transferPaymentMethod || (accountId ? 'acc-' + accountId : '');
+  const operationMethod = activeForm === 'TRANSFERENCIA' ? transferMethod : selectedPaymentMethod;
+  const operationInstrumentId = operationMethod.startsWith('inst-') ? Number(operationMethod.slice(5)) : null;
+  const operationInstrument = instruments.find(item => item.id === operationInstrumentId);
 
   const INSTRUMENT_TYPES = [
     { value: 'DEBIT_CARD', label: 'Tarjeta de Débito' },
@@ -276,6 +291,8 @@ export default function FAB({ onDivideReceipt } = {}) {
 
   const resetForm = () => {
     setThirdPartyOrigin(false);
+    setFeeConfig(emptyFeeConfig);
+    setTransferPaymentMethod('');
     setPayer(emptyThirdPartyPayment);
     setAmount('');
     setAmountReceived('');
@@ -314,7 +331,7 @@ export default function FAB({ onDivideReceipt } = {}) {
 
   const handleSourceAccountChange = (id) => {
     setAccountId(id);
-    setSourceMacetaId('');
+    if (id !== accountId) setSourceMacetaId('');
     const sourceAcc = accounts.find(a => a.id.toString() === id);
     const targetAcc = accounts.find(a => a.id.toString() === toAccountId);
     if (sourceAcc && targetAcc) {
@@ -375,7 +392,7 @@ export default function FAB({ onDivideReceipt } = {}) {
         } else {
           const rate = parseFloat(exchangeRate);
           if (!isNaN(rate) && rate > 0) {
-            setAmountReceived((parseFloat(val) * rate).toFixed(2));
+            setAmountReceived((parseFloat(val) * rate).toFixed(getCurrencyDecimals(targetAcc.currency, dbCurrencies)));
           }
         }
       }
@@ -387,7 +404,7 @@ export default function FAB({ onDivideReceipt } = {}) {
     const rate = parseFloat(val);
     const amt = parseFloat(amount);
     if (!isNaN(rate) && !isNaN(amt) && rate > 0) {
-      setAmountReceived((amt * rate).toFixed(2));
+      setAmountReceived((amt * rate).toFixed(getCurrencyDecimals(transferTarget?.currency, dbCurrencies)));
     }
   };
 
@@ -434,7 +451,7 @@ export default function FAB({ onDivideReceipt } = {}) {
     const draft = {
       date, amount, description, paymentMethod: selectedPaymentMethod,
       paymentCurrency: thirdPartyPaid ? payer.currency : selectedAccount?.currency,
-      thirdPartyPaid, ...(thirdPartyPaid ? { payer } : {}),
+      thirdPartyPaid, ...(thirdPartyPaid ? { payer } : { feeConfig: operationFee }),
     };
     if (onDivideReceipt) onDivideReceipt(draft);
     else openReceiptDraft(navigate, draft);
@@ -455,179 +472,23 @@ export default function FAB({ onDivideReceipt } = {}) {
           thirdPartyId: payer.id, currency: payer.currency, manualBaseAmount: getManualBaseAmount({ amount: parsedAmount, payment: payer, baseCurrency, currencies: dbCurrencies }),
         });
       } else if (activeForm === 'TRANSFERENCIA') {
-        if (!toAccountId) { setError('Selecciona la cuenta de destino'); return; }
-        if (accountId === toAccountId) { setError('Las cuentas de origen y destino deben ser distintas'); return; }
-
-        const parsedReceived = parseFloat(amountReceived);
-        if (isNaN(parsedReceived) || parsedReceived <= 0) { setError('Monto recibido inválido'); return; }
-
-        const sourceAccount = accounts.find(a => a.id.toString() === accountId);
-        const targetAccount = accounts.find(a => a.id.toString() === toAccountId);
-        if (!sourceAccount || !targetAccount) { setError('Cuentas no encontradas'); return; }
-
-        const transferId = 'TX-' + Date.now();
-        const isMultiCurrency = sourceAccount.currency !== targetAccount.currency;
-
-        let lotConsumptions = [];
-        let transferBaseAmount = convertAmountToBase(parsedAmount, sourceAccount.currency, baseCurrency, [], dbCurrencies);
-        let transferBaseCurrency = transferBaseAmount === null ? null : baseCurrency;
-
-        if (!isMultiCurrency && sourceAccount.currency === lotCurrency && Math.abs(parsedAmount - parsedReceived) > 0.005) {
-          setError(`Una transferencia entre cuentas ${lotCurrency} debe conservar el mismo monto.`);
-          return;
-        }
-
-        const sourceMaceta = sourceMacetaId ? macetas.find(m => m.id === parseInt(sourceMacetaId)) : null;
-        const targetMaceta = targetMacetaId ? macetas.find(m => m.id === parseInt(targetMacetaId)) : null;
-
-        await db.transaction('rw', [db.accounts, db.transactions, db.lots, db.maceta_allocations, db.macetas], async () => {
-          if (sourceAccount.currency === lotCurrency) {
-            const consumed = await consumeCurrencyLots(db, { accountId: sourceAccount.id, currency: lotCurrency, amount: parsedAmount });
-            lotConsumptions = consumed.consumptions;
-            transferBaseAmount = consumed.baseAmount;
-            transferBaseCurrency = consumed.baseCurrency;
-          }
-
-          // 1. Registrar salida
-          const targetBaseAmount = targetAccount.currency === lotCurrency
-            ? transferBaseAmount
-            : convertAmountToBase(parsedReceived, targetAccount.currency, baseCurrency, [], dbCurrencies);
-
-          const outDesc = description.trim()
-            ? `${description.trim()}${sourceMaceta ? ` · Retiro de meta: ${sourceMaceta.name}` : ''}`
-            : `Transferencia a ${targetAccount.name}${sourceMaceta ? ` · Retiro de meta: ${sourceMaceta.name}` : ''}`;
-
-          await db.transactions.add({
-            date: new Date(date + 'T12:00:00'),
-            type: 'TRANSFER_OUT',
-            amount: parsedAmount,
-            currency: sourceAccount.currency,
-            accountId: sourceAccount.id,
-            description: outDesc,
-            transferId,
-            baseAmount: transferBaseAmount,
-            baseCurrency: transferBaseCurrency,
-            lotConsumption: stringifyLotConsumption(lotConsumptions),
-            targetAmount: parsedReceived,
-            targetCurrency: targetAccount.currency,
-            targetAccountId: targetAccount.id,
-            exchangeRate: isMultiCurrency ? parsedReceived / parsedAmount : 1
-          });
-
-          // 2. Registrar entrada
-          const inDesc = description.trim()
-            ? `${description.trim()}${targetMaceta ? ` · Reposición a meta: ${targetMaceta.name}` : ''}`
-            : `Transferencia desde ${sourceAccount.name}${targetMaceta ? ` · Reposición a meta: ${targetMaceta.name}` : ''}`;
-
-          await db.transactions.add({
-            date: new Date(date + 'T12:00:00'),
-            type: 'TRANSFER_IN',
-            amount: parsedReceived,
-            currency: targetAccount.currency,
-            accountId: targetAccount.id,
-            description: inDesc,
-            transferId,
-            baseAmount: targetBaseAmount,
-            baseCurrency: targetBaseAmount === null ? null : baseCurrency,
-            targetAmount: parsedAmount,
-            targetCurrency: sourceAccount.currency,
-            targetAccountId: sourceAccount.id,
-            exchangeRate: isMultiCurrency ? parsedReceived / parsedAmount : 1
-          });
-
-          if (targetAccount.currency === lotCurrency) {
-            if (sourceAccount.currency === lotCurrency) {
-              for (const consumption of lotConsumptions) {
-                await createCurrencyLot(db, {
-                  transactionId: transferId,
-                  accountId: targetAccount.id,
-                  currency: lotCurrency,
-                  amount: consumption.amountConsumed,
-                  costCurrency: consumption.costCurrency,
-                  costAmount: consumption.costConsumed,
-                  date: new Date(date + 'T12:00:00'),
-                  sourceType: 'TRANSFER',
-                });
-              }
-            } else {
-              if (transferBaseAmount === null || transferBaseAmount <= 0) {
-                throw new Error(`La divisa ${sourceAccount.currency} no tiene una conversión válida a ${baseCurrency}.`);
-              }
-              await createCurrencyLot(db, {
-                transactionId: transferId,
-                accountId: targetAccount.id,
-                currency: lotCurrency,
-                amount: parsedReceived,
-                costCurrency: baseCurrency,
-                costAmount: transferBaseAmount,
-                date: new Date(date + 'T12:00:00'),
-                sourceType: 'TRANSFER',
-              });
-            }
-          }
-
-          // 3. Ajustar asignaciones de metas (macetas)
-          if (sourceMacetaId) {
-            const sMacetaId = parseInt(sourceMacetaId);
-            const sourceAllocs = await db.maceta_allocations.where('macetaId').equals(sMacetaId).toArray();
-            const currentSourceAlloc = sourceAllocs.find(a => a.accountId === sourceAccount.id);
-            if (currentSourceAlloc) {
-              const deductAmount = Math.min(parsedAmount, currentSourceAlloc.amount);
-              const newAllocAmount = currentSourceAlloc.amount - deductAmount;
-              if (newAllocAmount <= 0.001) {
-                await db.maceta_allocations.delete(currentSourceAlloc.id);
-              } else {
-                await db.maceta_allocations.update(currentSourceAlloc.id, { amount: newAllocAmount });
-              }
-              const updatedAllocs = await db.maceta_allocations.where('macetaId').equals(sMacetaId).toArray();
-              const totalAllocated = updatedAllocs.reduce((sum, a) => sum + a.amount, 0);
-              await db.macetas.update(sMacetaId, { currentAmount: Math.max(0, totalAllocated) });
-            }
-          }
-
-          if (targetMacetaId) {
-            const tMacetaId = parseInt(targetMacetaId);
-            const targetAllocs = await db.maceta_allocations.where('macetaId').equals(tMacetaId).toArray();
-            const currentTargetAlloc = targetAllocs.find(a => a.accountId === targetAccount.id);
-            if (currentTargetAlloc) {
-              await db.maceta_allocations.update(currentTargetAlloc.id, { amount: currentTargetAlloc.amount + parsedReceived });
-            } else {
-              await db.maceta_allocations.add({
-                macetaId: tMacetaId,
-                accountId: targetAccount.id,
-                amount: parsedReceived,
-                currency: targetMaceta?.currency || targetAccount.currency,
-                locked: false
-              });
-            }
-            const updatedTargetAllocs = await db.maceta_allocations.where('macetaId').equals(tMacetaId).toArray();
-            const totalAllocatedTarget = updatedTargetAllocs.reduce((sum, a) => sum + a.amount, 0);
-            await db.macetas.update(tMacetaId, { currentAmount: totalAllocatedTarget });
-          }
-
-          // 4. Actualizar balances
-          await db.accounts.update(sourceAccount.id, { balance: sourceAccount.balance - parsedAmount });
-          await db.accounts.update(targetAccount.id, { balance: targetAccount.balance + parsedReceived });
+        await registerOwnTransfer(db, {
+          sourceId: accountId, targetId: toAccountId, amount: parsedAmount,
+          received: sameTransferCurrency ? undefined : amountReceived,
+          date, description: description.trim(), instrumentId: operationInstrumentId,
+          feeConfig: operationFee, sourceMacetaId, targetMacetaId,
         });
-
+      } else if (activeForm === 'GASTO') {
+        await registerOwnExpense(db, {
+          accountId, instrumentId: operationInstrumentId, date, amount: parsedAmount, tagId,
+          description: description.trim(), thirdPartyId: selectedThirdPartyId, merchant: thirdPartyInput,
+          feeConfig: operationFee,
+        });
       } else {
-        const selectedAccount = accounts.find(a => a.id.toString() === accountId);
         if (!selectedAccount) { setError('Cuenta no encontrada'); return; }
 
-        let feeAmountVal = 0;
-        let selectedInstrumentId = null;
-        if (activeForm === 'GASTO' && selectedPaymentMethod) {
-          if (selectedPaymentMethod.startsWith('inst-')) {
-            selectedInstrumentId = parseInt(selectedPaymentMethod.replace('inst-', ''));
-            const inst = instruments.find(i => i.id === selectedInstrumentId);
-            if (inst) {
-              feeAmountVal = (parsedAmount * (inst.feePercentage || 0) / 100) + (inst.feeFixed || 0);
-            }
-          }
-        }
-
         let resolvedSourceId = incomeSourceId ? parseInt(incomeSourceId) : null;
-        if (activeForm === 'INGRESO' && (incomeSourceId === 'new' || newSourceName.trim())) {
+        if (incomeSourceId === 'new' || newSourceName.trim()) {
           const nameToUse = newSourceName.trim();
           const existing = incomeSources.find(s => s.name.toLowerCase() === nameToUse.toLowerCase());
           const selectedIncomeType = incomeTypes.find(type => type.id.toString() === newSourceIncomeTypeId) || incomeTypes[0] || null;
@@ -642,14 +503,12 @@ export default function FAB({ onDivideReceipt } = {}) {
             });
         }
 
-        let lotConsumptions = [];
-        const amountWithFee = activeForm === 'GASTO' ? parsedAmount + feeAmountVal : parsedAmount;
-        let baseAmount = convertAmountToBase(amountWithFee, selectedAccount.currency, baseCurrency, [], dbCurrencies);
+        let baseAmount = convertAmountToBase(parsedAmount, selectedAccount.currency, baseCurrency, [], dbCurrencies);
         let transactionBaseCurrency = baseAmount === null ? null : baseCurrency;
         const transactionId = 'TX-' + Date.now();
 
         let parsedRate = null;
-        if (activeForm === 'INGRESO' && selectedAccount.currency === lotCurrency) {
+        if (selectedAccount.currency === lotCurrency) {
           parsedRate = parseFloat(exchangeRate);
           if (isNaN(parsedRate) || parsedRate <= 0) {
             setError(`Ingresa una tasa ${lotCurrency}/${baseCurrency} válida.`);
@@ -660,17 +519,6 @@ export default function FAB({ onDivideReceipt } = {}) {
         }
 
         await db.transaction('rw', [db.accounts, db.transactions, db.lots, db.third_parties, db.debts, db.debt_payments], async () => {
-          if (activeForm === 'GASTO' && selectedAccount.currency === lotCurrency) {
-            const consumed = await consumeCurrencyLots(db, {
-              accountId: selectedAccount.id,
-              currency: lotCurrency,
-              amount: parsedAmount + feeAmountVal,
-            });
-            lotConsumptions = consumed.consumptions;
-            baseAmount = consumed.baseAmount;
-            transactionBaseCurrency = consumed.baseCurrency;
-          }
-
           // Resolviendo el Tercero (Comercio)
           let resolvedThirdPartyId = selectedThirdPartyId ? parseInt(selectedThirdPartyId) : null;
           if (thirdPartyInput.trim()) {
@@ -682,30 +530,21 @@ export default function FAB({ onDivideReceipt } = {}) {
             }
           }
 
-          // Los movimientos divididos se registran en el motor unificado.
-          const totalAmountToSave = activeForm === 'GASTO' ? (parsedAmount + feeAmountVal) : parsedAmount;
-          const selectedTag = tags.find(t => t.id === parseInt(tagId));
-          const resolvedPillar = selectedTag?.pillar || 'NEED';
           await db.transactions.add({
             id: transactionId,
             date: new Date(date + 'T12:00:00'),
-            type: activeForm === 'GASTO' ? 'OUT' : 'IN',
-            amount: totalAmountToSave,
-            fee: activeForm === 'GASTO' ? feeAmountVal : undefined,
+            type: 'IN',
+            amount: parsedAmount,
             currency: selectedAccount.currency,
             accountId: parseInt(accountId),
-            tagId: activeForm === 'GASTO' && tagId ? parseInt(tagId) : null,
-            pillar: activeForm === 'GASTO' ? resolvedPillar : null,
-            incomeSourceId: activeForm === 'INGRESO' ? resolvedSourceId : null,
+            incomeSourceId: resolvedSourceId,
             description: description.trim(),
             baseAmount,
             baseCurrency: transactionBaseCurrency,
-            lotConsumption: lotConsumptions.length > 0 ? JSON.stringify(lotConsumptions) : null,
-            thirdPartyId: resolvedThirdPartyId,
-            instrumentId: selectedInstrumentId
+            thirdPartyId: resolvedThirdPartyId
           });
 
-          if (activeForm === 'INGRESO' && selectedAccount.currency === lotCurrency && parsedRate) {
+          if (selectedAccount.currency === lotCurrency && parsedRate) {
             await createCurrencyLot(db, {
               transactionId,
               accountId: selectedAccount.id,
@@ -718,9 +557,7 @@ export default function FAB({ onDivideReceipt } = {}) {
             });
           }
 
-          // 3. Actualizar balance de la cuenta
-          const delta = activeForm === 'GASTO' ? -(parsedAmount + feeAmountVal) : parsedAmount;
-          await db.accounts.update(parseInt(accountId), { balance: selectedAccount.balance + delta });
+          await db.accounts.update(selectedAccount.id, { balance: selectedAccount.balance + parsedAmount });
         });
 
       }
@@ -738,7 +575,7 @@ export default function FAB({ onDivideReceipt } = {}) {
       <label htmlFor="tx-amount" className="label-section mb-2 block">Monto ({thirdPartyPaid ? payer.currency || "—" : selectedAccountCurrency})</label>
       <input
         id="tx-amount"
-        type="number" step="0.01" inputMode="decimal"
+        type="number" step={1 / 10 ** getCurrencyDecimals(thirdPartyPaid ? payer.currency : selectedAccountCurrency, dbCurrencies)} inputMode="decimal"
         value={amount} onChange={e => setAmount(e.target.value)}
         placeholder="0.00"
         className="w-full text-[32px] font-[300] text-noria-text bg-transparent outline-none placeholder:text-[rgba(26,26,26,0.15)]"
@@ -890,10 +727,6 @@ export default function FAB({ onDivideReceipt } = {}) {
                         const targetAcc = accounts.find(a => a.id.toString() === toAccountId);
                         const isMultiCurrency = sourceAcc && targetAcc && sourceAcc.currency !== targetAcc.currency;
 
-                        const amtNum = parseFloat(amount) || 0;
-                        const recNum = parseFloat(amountReceived) || 0;
-                        const feeAmt = Math.max(0, amtNum - recNum);
-
                         return (
                           <>
                             <div className="grid grid-cols-2 gap-4">
@@ -901,7 +734,7 @@ export default function FAB({ onDivideReceipt } = {}) {
                                 <p className="label-section mb-1">Monto a Enviar ({sourceAcc?.currency || ''})</p>
                                 <input
                                   id="tx-amount-sent"
-                                  type="number" step="0.01" inputMode="decimal"
+                                  type="number" step={1 / 10 ** getCurrencyDecimals(sourceAcc?.currency, dbCurrencies)} inputMode="decimal"
                                   value={amount} onChange={e => handleAmountChange(e.target.value)}
                                   placeholder="0.00"
                                   className="w-full text-[22px] font-[300] text-noria-text bg-transparent outline-none placeholder:text-[rgba(26,26,26,0.15)]"
@@ -913,8 +746,8 @@ export default function FAB({ onDivideReceipt } = {}) {
                                 <p className="label-section mb-1">Monto a Recibir ({targetAcc?.currency || ''})</p>
                                 <input
                                   id="tx-amount-received"
-                                  type="number" step="0.01" inputMode="decimal"
-                                  value={amountReceived} onChange={e => handleAmountReceivedChange(e.target.value)}
+                                  type="number" step={1 / 10 ** getCurrencyDecimals(targetAcc?.currency, dbCurrencies)} inputMode="decimal"
+                                  readOnly={sameTransferCurrency} value={sameTransferCurrency ? amount : amountReceived} onChange={e => handleAmountReceivedChange(e.target.value)}
                                   placeholder="0.00"
                                   className="w-full text-[22px] font-[300] text-noria-text bg-transparent outline-none placeholder:text-[rgba(26,26,26,0.15)]"
                                   required
@@ -923,7 +756,7 @@ export default function FAB({ onDivideReceipt } = {}) {
                             </div>
 
                             {/* Mostrar Tasa de Cambio o Comisiones */}
-                            {isMultiCurrency ? (
+                            {isMultiCurrency && (
                               <div className="p-2.5 border border-[rgba(0,0,0,0.06)] rounded bg-[rgba(26,26,26,0.01)] flex justify-between items-center animate-fade-in">
                                 <span className="label-section">Tasa de Cambio Implícita:</span>
                                 <div className="flex items-center space-x-1">
@@ -936,13 +769,6 @@ export default function FAB({ onDivideReceipt } = {}) {
                                   <span className="text-[10px] text-noria-muted">{targetAcc?.currency}/{sourceAcc?.currency}</span>
                                 </div>
                               </div>
-                            ) : (
-                              feeAmt > 0 && (
-                                <div className="p-2.5 border border-[rgba(0,0,0,0.06)] rounded bg-[rgba(26,26,26,0.01)] flex justify-between items-center animate-fade-in text-[12px] font-mono text-noria-text/60">
-                                  <span>Comisión cobrada:</span>
-                                  <span className="text-noria-amber font-[500]">${fmt(feeAmt)}</span>
-                                </div>
-                              )
                             )}
                           </>
                         );
@@ -965,29 +791,8 @@ export default function FAB({ onDivideReceipt } = {}) {
                       ) : amountField}
 
                       {activeForm === 'GASTO' && !thirdPartyPaid && (
-                        (() => {
-                          if (!selectedPaymentMethod) return null;
-                          const instId = selectedPaymentMethod.startsWith('inst-') ? parseInt(selectedPaymentMethod.replace('inst-', '')) : null;
-                          const inst = instId ? instruments.find(i => i.id === instId) : null;
-                          if (!inst || (!inst.feePercentage && !inst.feeFixed)) return null;
-
-                          const baseAmt = parseFloat(amount) || 0;
-                          const estimatedFee = (baseAmt * (inst.feePercentage || 0) / 100) + (inst.feeFixed || 0);
-                          if (estimatedFee <= 0) return null;
-
-                          return (
-                            <div className="p-2.5 border border-[rgba(0,0,0,0.06)] rounded bg-[rgba(26,26,26,0.01)] text-[12px] font-mono text-noria-text/60 space-y-1 animate-fade-in">
-                              <div className="flex justify-between">
-                                <span>Comisión estimada:</span>
-                                <span className="text-noria-amber font-[500]">{estimatedFee.toLocaleString('en-US', { minimumFractionDigits: 2 })} {selectedAccountCurrency}</span>
-                              </div>
-                              <div className="flex justify-between border-t border-[rgba(0,0,0,0.06)] pt-1 text-[11px]">
-                                <span>Total a debitar:</span>
-                                <span className="font-[600] text-[#1A1A1A]">{(baseAmt + estimatedFee).toLocaleString('en-US', { minimumFractionDigits: 2 })} {selectedAccountCurrency}</span>
-                              </div>
-                            </div>
-                          );
-                        })()
+                        <OperationFeeFields id="quick-expense-fee" amount={amount} currency={selectedAccount?.currency}
+                          currencies={dbCurrencies} tariff={operationInstrument} value={operationFee} onChange={setFeeConfig} tags={tags} />
                       )}
 
                       {activeForm === 'INGRESO' && selectedAccountCurrency === lotCurrency && (
@@ -1368,22 +1173,22 @@ export default function FAB({ onDivideReceipt } = {}) {
 
                         return (
                           <>
-                            <div className="grid grid-cols-2 gap-4">
+                            <div className="grid grid-cols-2 items-end gap-4">
+                              <PaymentMethodSelector id="tx-transfer-origin" label="Cuenta / Instrumento origen"
+                                value={transferMethod} activeAccounts={activeAccounts} institutions={institutions} instruments={instruments}
+                                onChange={event => {
+                                  const value = event.target.value;
+                                  const nextId = getAccountIdFromPaymentMethod(value);
+                                  setTransferPaymentMethod(value);
+                                  setFeeConfig(current => ({
+                                    ...current, automatic: true,
+                                    manual: accounts.find(account => String(account.id) === nextId)?.currency === selectedAccount?.currency
+                                      ? current.manual : '',
+                                  }));
+                                  handleSourceAccountChange(nextId);
+                                }} />
                               <div>
-                                <label className="muji-header block mb-1">Desde Cuenta</label>
-                                <select id="tx-account" value={accountId} onChange={e => handleSourceAccountChange(e.target.value)}
-                                  className="muji-input" required>
-                                  {accountGroups.map(group => (
-                                    <optgroup key={`src-group-${group.institution.id}`} label={group.institution.name}>
-                                      {group.accounts.map(acc => (
-                                        <option key={acc.id} value={acc.id}>{acc.name} ({acc.currency})</option>
-                                      ))}
-                                    </optgroup>
-                                  ))}
-                                </select>
-                              </div>
-                              <div>
-                                <label className="muji-header block mb-1">Hacia Cuenta</label>
+                                <label htmlFor="tx-account-dest" className="muji-header block mb-1">Hacia Cuenta</label>
                                 <select id="tx-account-dest" value={toAccountId} onChange={e => handleTargetAccountChange(e.target.value)}
                                   className="muji-input" required>
                                   {accountGroups.map(group => (
@@ -1396,6 +1201,9 @@ export default function FAB({ onDivideReceipt } = {}) {
                                 </select>
                               </div>
                             </div>
+
+                            <OperationFeeFields id="transfer-fee" amount={amount} currency={selectedAccount?.currency}
+                              currencies={dbCurrencies} tariff={operationInstrument} value={operationFee} onChange={setFeeConfig} tags={tags} />
 
                             {/* Opciones avanzadas de metas (colapsable) */}
                             {hasMetaOptions && (
@@ -1481,8 +1289,14 @@ export default function FAB({ onDivideReceipt } = {}) {
                               value={selectedPaymentMethod}
                               onChange={e => {
                                 const val = e.target.value;
+                                const nextId = getAccountIdFromPaymentMethod(val);
                                 setSelectedPaymentMethod(val);
-                                setAccountId(getAccountIdFromPaymentMethod(val));
+                                setFeeConfig(current => ({
+                                  ...current, automatic: true,
+                                  manual: accounts.find(account => String(account.id) === nextId)?.currency === selectedAccount?.currency
+                                    ? current.manual : '',
+                                }));
+                                setAccountId(nextId);
                               }}
                               className="muji-input" required
                             >

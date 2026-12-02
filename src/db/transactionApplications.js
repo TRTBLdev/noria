@@ -1,3 +1,4 @@
+import { reparentExpenseFee } from './operationFees.js';
 import { convertAmountToBase, getParityUnitsPerBase } from '../utils/currency.js';
 import { validateMultiDebtAllocation } from '../utils/debtAllocation.js';
 import { allocateAmount, distributeLotConsumptions, getCurrencyDecimals, roundMoney } from '../utils/moneyAllocation.js';
@@ -209,6 +210,9 @@ export async function addApplicationInTransaction(database, {
   periodId = null,
   isExpenseOrigin = false,
 }) {
+  if (transaction?.isOperationFee || transaction?.isTransferFee) {
+    throw new Error('La comisión se gestiona desde la operación principal.');
+  }
   if (transaction?.paymentOrigin === 'THIRD_PARTY' && (targetType === APPLICATION_TARGETS.DEBT || transaction.isPayerShare)) {
     throw new Error('El gasto pagado por un tercero no se puede aplicar a ese destino.');
   }
@@ -375,7 +379,7 @@ export function applyExpenseReceivable(database, { transactionId, thirdPartyId, 
   return database.transaction('rw', [database.transactions, database.transaction_applications, database.debts,
     database.anchors, database.third_parties, database.currencies], async () => {
     const transaction = await database.transactions.get(transactionId);
-    if (!isPersonalExpenseTransaction(transaction) || transaction.paymentOrigin === 'THIRD_PARTY' || transaction.accountId == null
+    if (!isPersonalExpenseTransaction(transaction) || transaction.isOperationFee || transaction.isTransferFee || transaction.paymentOrigin === 'THIRD_PARTY' || transaction.accountId == null
         || await database.transaction_applications.where('transactionId').equals(transactionId).count()) {
       throw new Error('Selecciona un gasto propio sin otros vínculos.');
     }
@@ -635,6 +639,7 @@ export async function applyTransactionToMultipleDebts(database, {
   ], async () => {
     let transaction = await database.transactions.get(transactionId);
     if (!transaction) throw new Error('La transacción ya no existe.');
+    if (transaction.isOperationFee || transaction.isTransferFee) throw new Error('La comisión se gestiona desde la operación principal.');
     if (transaction.type !== 'OUT') throw new Error('Solo los gastos salientes pueden aplicarse a deudas por pagar.');
 
     const existingApps = await database.transaction_applications.where('transactionId').equals(transactionId).toArray();
@@ -695,6 +700,8 @@ export async function applyTransactionToMultipleDebts(database, {
       let receiptId = transaction.receiptId;
       if (!receiptId) {
         receiptId = `RCP-${Date.now()}-${Math.random().toString(36).slice(2, 8).toUpperCase()}`;
+        await reparentExpenseFee(database, transaction, receiptId);
+        const separateFee = transaction.feeTransactionId ? await database.transactions.get(transaction.feeTransactionId) : null;
         await database.receipts.add({
           id: receiptId,
           splitGroupId: receiptId,
@@ -713,18 +720,20 @@ export async function applyTransactionToMultipleDebts(database, {
           invoiceTotal: null,
           paymentCurrency: transaction.currency,
           paymentAmount: capacity,
-          feeAmount: originalFee,
-          paymentTotal: transaction.amount,
+          feeAmount: separateFee?.amount ?? originalFee,
+          paymentTotal: roundMoney(transaction.amount + (separateFee?.amount ?? 0), decimals),
+          ...(transaction.feePolicy ? { feePolicy: transaction.feePolicy, feeTransactionId: separateFee?.id ?? null } : {}),
           implicitRate: null,
           createdAt: new Date(),
           convertedFromTransactionId: transaction.id,
         });
       }
 
-      const { id: _ignoredId, applicationId: _a, debtId: _d, applicationCount: _c, ...baseFields } = transaction;
+      const { id: _ignoredId, applicationId: _a, debtId: _d, applicationCount: _c, feePolicy: _policy, feeTransactionId: _fee, ...baseFields } = transaction;
       await database.transactions.update(transaction.id, {
         amount: debtAmount,
         fee: 0,
+        ...(transaction.feePolicy ? { feePolicy: null, feeTransactionId: null } : {}),
         paymentPrincipalAmount: totalSource,
         receiptId,
         splitGroupId: receiptId,

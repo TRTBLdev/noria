@@ -1,3 +1,4 @@
+import { EXPENSE_FEE_TAG_KEY, resolveOperationFee, writeOperationFee, reparentExpenseFee } from './operationFees.js';
 import { allocateAmount, assertAmountsEqual, distributeLotConsumptions, getCurrencyDecimals, roundMoney } from '../utils/moneyAllocation.js';
 import { assertThirdPartyPayableEditable, saveThirdPartyPayable, thirdPartyBaseAmount, validateThirdPartyPayment } from './thirdPartyExpenses.js';
 import { convertAmountToBase } from '../utils/currency.js';
@@ -97,13 +98,13 @@ function normalizeParts(parts, groupKind, hasTaxBreakdown, thirdPartyPaid) {
   });
 }
 
-async function writeTransactionGroupInTransaction(database, input, { reuseReceiptId = null, preserveCreatedAt = null, previousPayableId = null } = {}) {
+async function writeTransactionGroupInTransaction(database, input, { reuseReceiptId = null, preserveCreatedAt = null, previousPayableId = null, previousFeePolicy = null } = {}) {
   const groupKind = Object.values(TRANSACTION_GROUP_KINDS).includes(input.groupKind)
     ? input.groupKind
     : TRANSACTION_GROUP_KINDS.RECEIPT;
   const hasTaxBreakdown = groupKind === TRANSACTION_GROUP_KINDS.RECEIPT && input.hasTaxBreakdown !== false;
   const thirdPartyPaid = input.paymentOrigin === 'THIRD_PARTY' || input.thirdPartyId != null;
-  if (thirdPartyPaid && (groupKind !== TRANSACTION_GROUP_KINDS.RECEIPT || input.accountId != null || input.instrumentId || Number(input.feeAmount))) {
+  if (thirdPartyPaid && (groupKind !== TRANSACTION_GROUP_KINDS.RECEIPT || input.accountId != null || input.instrumentId || input.feeConfig || Number(input.feeAmount))) {
     throw new Error('El ticket pagado por un tercero requiere un origen sin cuenta ni comisión propia.');
   }
   const payerId = thirdPartyPaid ? await validateThirdPartyPayment(database, input.thirdPartyId, input.paymentCurrency) : null;
@@ -121,8 +122,13 @@ async function writeTransactionGroupInTransaction(database, input, { reuseReceip
     : null;
   const invoiceDecimals = getCurrencyDecimals(invoiceCurrency || paymentCurrency, currencies);
   const paymentAmount = roundMoney(assertPositive(input.paymentAmount, 'El monto del movimiento'), paymentDecimals);
-  const feeAmount = roundMoney(Math.max(0, Number(input.feeAmount) || 0), paymentDecimals);
-  const paymentTotal = roundMoney(paymentAmount + feeAmount, paymentDecimals);
+  const separateFee = account && input.feeConfig != null ? await resolveOperationFee(database, {
+    account, amount: paymentAmount, instrumentId: input.instrumentId, feeConfig: input.feeConfig,
+    currencies, previousPolicy: previousFeePolicy,
+  }) : null;
+  const feeAmount = separateFee ? 0 : roundMoney(Math.max(0, Number(input.feeAmount) || 0), paymentDecimals);
+  const principalDebit = roundMoney(paymentAmount + feeAmount, paymentDecimals);
+  const paymentTotal = roundMoney(principalDebit + (separateFee?.total ?? 0), paymentDecimals);
   const parts = normalizeParts(input.parts, groupKind, hasTaxBreakdown, thirdPartyPaid);
   if (paymentAmount <= 0) throw new Error('Indica un monto de pago mayor a cero.');
 
@@ -355,14 +361,15 @@ async function writeTransactionGroupInTransaction(database, input, { reuseReceip
     }
   }
 
-  let totalBaseAmount = convertAmountToBase(paymentTotal, paymentCurrency, baseCurrency, [], currencies);
+  let totalBaseAmount = convertAmountToBase(principalDebit, paymentCurrency, baseCurrency, [], currencies);
   let transactionBaseCurrency = totalBaseAmount === null ? null : baseCurrency;
   let lotConsumptions = [];
   if (account && paymentCurrency === lotCurrency) {
     const consumed = await consumeCurrencyLots(database, {
       accountId: account.id,
       currency: lotCurrency,
-      amount: paymentTotal,
+      amount: principalDebit,
+      ...(separateFee ? { throughDate: date } : {}),
     });
     totalBaseAmount = consumed.baseAmount;
     transactionBaseCurrency = consumed.baseCurrency;
@@ -409,7 +416,8 @@ async function writeTransactionGroupInTransaction(database, input, { reuseReceip
     paymentCurrency,
     paymentAmount,
     tipAmount: Math.max(0, Number(input.tipAmount) || 0),
-    feeAmount,
+    feeAmount: separateFee?.total ?? feeAmount,
+    ...(separateFee ? { feePolicy: separateFee.policy } : {}),
     paymentTotal,
     implicitRate: invoiceRate,
     createdAt: preserveCreatedAt || new Date(),
@@ -582,6 +590,13 @@ async function writeTransactionGroupInTransaction(database, input, { reuseReceip
     savedTransactions.push(await database.transactions.get(txId));
   }
 
+  if (separateFee) {
+    const feeTransactionId = await writeOperationFee(database, {
+      fee: separateFee, context: { currencies, baseCurrency, lotCurrency }, account, date,
+      links: { receiptId }, preferenceKey: EXPENSE_FEE_TAG_KEY,
+    });
+    if (feeTransactionId) await database.receipts.update(receiptId, { feeTransactionId });
+  }
   if (account) await database.accounts.update(account.id, { balance: account.balance - paymentTotal });
   return { receiptId, groupKind, transactions: savedTransactions, paymentTotal };
 }
@@ -600,8 +615,9 @@ export async function createTransactionGroup(database, input) {
     database.spending_goal_periods,
     database.currencies,
     database.tags,
+    database.instruments,
     database.app_config,
-  ], () => writeTransactionGroupInTransaction(database, input));
+  ], async () => await writeTransactionGroupInTransaction(database, input));
 }
 
 export function createReceiptExpense(database, input) {
@@ -616,7 +632,10 @@ export function createReceiptExpense(database, input) {
 export async function revertReceiptGroupInTransaction(database, receiptId, { preservePayable = false, forEdit = false } = {}) {
   const receipt = await database.receipts.get(receiptId);
   const transactions = await database.transactions.where('receiptId').equals(receiptId).toArray();
-  if (!receipt || transactions.length === 0) throw new Error('El grupo ya no existe.');
+  if (!receipt || !transactions.some(tx => !tx.isOperationFee)) throw new Error('El grupo ya no existe.');
+  if (receipt.feeTransactionId && !transactions.some(tx => tx.id === receipt.feeTransactionId && tx.isOperationFee && tx.accountId === receipt.accountId)) {
+    throw new Error('No se pudo verificar la comisión del ticket.');
+  }
 
   await assertThirdPartyPayableEditable(database, receipt.thirdPartyPayableId);
   if (receipt.thirdPartyPayableId && !preservePayable) await database.debts.delete(receipt.thirdPartyPayableId);
@@ -722,6 +741,7 @@ export async function updateTransactionGroup(database, receiptId, newInput) {
     database.spending_goal_periods,
     database.currencies,
     database.tags,
+    database.instruments,
     database.app_config,
   ], async () => {
     const receipt = await database.receipts.get(receiptId);
@@ -730,7 +750,14 @@ export async function updateTransactionGroup(database, receiptId, newInput) {
       throw new Error('El origen de pago se conserva al editar.');
     }
     const previous = await revertReceiptGroupInTransaction(database, receiptId, { preservePayable: true, forEdit: true });
-    return writeTransactionGroupInTransaction(database, newInput, {
+    const input = { ...newInput };
+    if (previous.receipt.feePolicy && input.feeConfig == null) input.feeConfig = previous.receipt.feePolicy;
+    if (!previous.receipt.feePolicy && previous.receipt.feeAmount > 0) {
+      input.feeConfig = undefined;
+      input.feeAmount = previous.receipt.feeAmount;
+    }
+    return writeTransactionGroupInTransaction(database, input, {
+      previousFeePolicy: previous.receipt.accountId === Number(input.accountId) ? previous.receipt.feePolicy : null,
       previousPayableId: previous.receipt.thirdPartyPayableId,
       reuseReceiptId: receiptId,
       preserveCreatedAt: previous.receipt.createdAt,
@@ -741,7 +768,7 @@ export async function updateTransactionGroup(database, receiptId, newInput) {
 export async function loadTransactionGroupForEdit(database, receiptId) {
   const receipt = await database.receipts.get(receiptId);
   if (!receipt) throw new Error('El movimiento dividido ya no existe.');
-  const transactions = (await database.transactions.where('receiptId').equals(receiptId).toArray())
+  const transactions = (await database.transactions.where('receiptId').equals(receiptId).filter(tx => !tx.isOperationFee).toArray())
     .sort((left, right) => Number(left.id) - Number(right.id));
   const txIds = new Set(transactions.map(item => item.id));
   const applications = await database.transaction_applications
@@ -768,29 +795,29 @@ export async function loadTransactionGroupForEdit(database, receiptId) {
 }
 
 export async function splitExistingTransaction(database, transactionId, parts) {
-  const original = await database.transactions.get(transactionId);
-  if (!original) throw new Error('La transacción ya no existe.');
-  if (original.paymentOrigin === 'THIRD_PARTY' || original.type !== 'OUT' || original.receiptId || original.splitGroupId || original.transferId || original.debtId
-    || ['BALANCE_ADJUSTMENT', 'OPENING_BALANCE', 'LOAN_DISBURSEMENT'].includes(original.cashflowKind)) {
-    throw new Error('Esta transacción no puede convertirse en split.');
-  }
-  const application = await database.transaction_applications.where('transactionId').equals(transactionId).first();
-  if (application) throw new Error('Desvincula la transacción antes de dividirla.');
-  const normalized = parts.map((part, index) => ({
-    ...part,
-    amount: assertPositive(part.amount, `El monto del fragmento #${index + 1}`),
-  }));
-  const currencies = await database.currencies.toArray();
-  const decimals = getCurrencyDecimals(original.currency, currencies);
-  assertAmountsEqual(normalized.reduce((sum, part) => sum + part.amount, 0), original.amount, decimals, 'Los fragmentos deben sumar el monto original.');
-  const receiptId = makeReceiptId();
-  const weights = normalized.map(part => part.amount);
-  const feeShares = allocateAmount(Number(original.fee) || 0, weights, decimals);
-  const baseShares = positiveNumber(original.baseAmount) ? allocateAmount(Number(original.baseAmount), weights, 6) : normalized.map(() => null);
-  const lotsByPart = distributeLotConsumptions(parseLotConsumption(original.lotConsumption), weights);
-  const paymentAmount = Math.max(0, Number(original.amount) - (Number(original.fee) || 0));
+  return database.transaction('rw', [database.transactions, database.receipts, database.transaction_applications, database.currencies], async () => {
+    const original = await database.transactions.get(transactionId);
+    if (!original) throw new Error('La transacción ya no existe.');
+    if (original.isOperationFee || original.paymentOrigin === 'THIRD_PARTY' || original.type !== 'OUT' || original.receiptId || original.splitGroupId || original.transferId || original.debtId
+      || ['BALANCE_ADJUSTMENT', 'OPENING_BALANCE', 'LOAN_DISBURSEMENT'].includes(original.cashflowKind)) {
+      throw new Error('Esta transacción no puede convertirse en split.');
+    }
+    const application = await database.transaction_applications.where('transactionId').equals(transactionId).first();
+    if (application) throw new Error('Desvincula la transacción antes de dividirla.');
+    const normalized = parts.map((part, index) => ({
+      ...part,
+      amount: assertPositive(part.amount, `El monto del fragmento #${index + 1}`),
+    }));
+    const currencies = await database.currencies.toArray();
+    const decimals = getCurrencyDecimals(original.currency, currencies);
+    assertAmountsEqual(normalized.reduce((sum, part) => sum + part.amount, 0), original.amount, decimals, 'Los fragmentos deben sumar el monto original.');
+    const receiptId = makeReceiptId();
+    const weights = normalized.map(part => part.amount);
+    const feeShares = allocateAmount(Number(original.fee) || 0, weights, decimals);
+    const baseShares = positiveNumber(original.baseAmount) ? allocateAmount(Number(original.baseAmount), weights, 6) : normalized.map(() => null);
+    const lotsByPart = distributeLotConsumptions(parseLotConsumption(original.lotConsumption), weights);
+    const paymentAmount = Math.max(0, Number(original.amount) - (Number(original.fee) || 0));
 
-  return database.transaction('rw', [database.transactions, database.receipts], async () => {
     await database.receipts.add({
       id: receiptId,
       splitGroupId: receiptId,
@@ -816,7 +843,15 @@ export async function splitExistingTransaction(database, transactionId, parts) {
       convertedFromTransactionId: original.id,
     });
     const created = [];
-    const { id: originalId, ...originalFields } = original;
+    const { id: originalId, feePolicy, feeTransactionId, ...originalFields } = original;
+    if (feePolicy) {
+      await reparentExpenseFee(database, original, receiptId);
+      const child = feeTransactionId ? await database.transactions.get(feeTransactionId) : null;
+      await database.receipts.update(receiptId, {
+        feePolicy, feeTransactionId: feeTransactionId ?? null,
+        feeAmount: child?.amount ?? 0, paymentTotal: roundMoney(original.amount + (child?.amount ?? 0), decimals),
+      });
+    }
     for (let index = 0; index < normalized.length; index += 1) {
       const part = normalized[index];
       const principal = Math.max(0, part.amount - feeShares[index]);

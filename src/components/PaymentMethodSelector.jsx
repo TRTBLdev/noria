@@ -38,14 +38,16 @@ export default function PaymentMethodSelector({
   institutions = [],
   instruments = [],
   required = true,
+  id = 'payment-method',
+  label,
 }) {
-  const selectorLabel = isCobrar ? 'Cuenta de depósito' : 'Medio de pago';
+  const selectorLabel = label || (isCobrar ? 'Cuenta de depósito' : 'Medio de pago');
   const groups = groupAccountsByInstitution(activeAccounts, institutions);
 
   return (
-    <FormField label={selectorLabel} htmlFor="payment-method">
+    <FormField label={selectorLabel} htmlFor={id}>
       <SelectInput
-        id="payment-method"
+        id={id}
         value={value}
         onChange={onChange}
         required={required}
@@ -81,7 +83,7 @@ export default function PaymentMethodSelector({
                       </option>
                       {acctInsts.map(i => (
                         <option key={`inst-${i.id}`} value={`inst-${i.id}`}>
-                          {acc.name} — {i.alias || i.type} ({acc.currency})
+                          {acc.name} — {i.alias || (i.type === 'MOBILE_PAYMENT' ? 'Pago Móvil' : i.type)} ({acc.currency})
                         </option>
                       ))}
                     </React.Fragment>
