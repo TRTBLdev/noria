@@ -17,7 +17,7 @@ import { reconcileAccountBalance } from '../db/accountReconciliation.js';
 import { addAnchorTemplateWithCurrentInstances, syncAnchorTemplateCurrentInstances } from '../db/anchorRecurrence.js';
 import { deleteTransactionSafely, updateTransactionSafely } from '../db/transactionSafety.js';
 import { convertAmountToBase } from '../utils/currency.js';
-import { formatAmountWithSymbol } from '../utils/format.js';
+import { formatAmountWithSymbol, getCurrencySymbol } from '../utils/format.js';
 
 // Map parameters for readable instrument types
 const INSTRUMENT_TYPES = [
@@ -1951,6 +1951,7 @@ Esta acción eliminará todas las aportaciones mensuales programadas (ahorros) v
           onClose={() => setDistributingMaceta(null)}
           accounts={activeAccounts}
           macetaAllocations={macetaAllocations}
+          dbCurrencies={dbCurrencies}
           onSaved={() => setDistributingMaceta(null)}
         />
       )}
@@ -1962,7 +1963,7 @@ Esta acción eliminará todas las aportaciones mensuales programadas (ahorros) v
 }
 
 /* ── SUB-COMPONENTE: Modal para Asignar Fondos Multi-cuenta ── */
-function AssignFundsModal({ maceta, onClose, accounts, macetaAllocations, onSaved }) {
+function AssignFundsModal({ maceta, onClose, accounts, macetaAllocations, dbCurrencies, onSaved }) {
   const [error, setError] = useState('');
   const [allocationsInput, setAllocationsInput] = useState({});
 
@@ -2082,7 +2083,7 @@ function AssignFundsModal({ maceta, onClose, accounts, macetaAllocations, onSave
                     </p>
                   </div>
                   <div className="w-28 flex items-center space-x-1">
-                    <span className="text-[12px] text-noria-muted">{getCurrencySymbol(acc.currency)}</span>
+                    <span className="text-[12px] text-noria-muted">{getCurrencySymbol(acc.currency, dbCurrencies)}</span>
                     <input
                       type="number"
                       step="1"
