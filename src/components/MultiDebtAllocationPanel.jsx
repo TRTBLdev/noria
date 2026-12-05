@@ -4,6 +4,7 @@ import CategorySelect from './CategorySelect.jsx';
 import { FormField, NumberInput, SegmentedChoice, TextInput } from './FormSystem.jsx';
 import {
   computeFifoAllocation,
+  INCOME_REMAINDER_ACTIONS,
   getDebtRemainingAmount,
   sortDebtsFifo,
   suggestFifoSelection,
@@ -27,6 +28,32 @@ const formatDebtDate = value => {
     ? 'Sin fecha'
     : date.toLocaleDateString('es-VE', { day: '2-digit', month: 'short', year: 'numeric' });
 };
+
+export function IncomeRemainderChoice({ split, sourceCurrency, debtCurrency, person, value, onChange }) {
+  return (
+    <div className="space-y-2 border-l-2 border-[#647C78] pl-3">
+      <p className="text-[12px]">
+        Se aplican <CurrencyAmount amount={split.targetAmount} currencyCode={debtCurrency} />
+        {sourceCurrency !== debtCurrency && (
+          <> con <CurrencyAmount amount={split.sourceAmount} currencyCode={sourceCurrency} /> del ingreso</>
+        )}.
+      </p>
+      <p className="text-[12px]">
+        Excedente <CurrencyAmount amount={split.remainderSource} currencyCode={sourceCurrency} />
+      </p>
+      <SegmentedChoice
+        label="Destino del excedente"
+        value={value}
+        onChange={onChange}
+        options={[
+          { value: INCOME_REMAINDER_ACTIONS.CREATE_PAYABLE, label: person ? `Dejar a favor de ${person.name}` : 'Dejar saldo a favor', disabled: !person },
+          { value: INCOME_REMAINDER_ACTIONS.FREE_INCOME, label: 'Dejar como ingreso libre' },
+        ]}
+      />
+      {!person && <p className="text-[11px] text-noria-muted">Asigna un tercero a la deuda para guardar el saldo a su favor.</p>}
+    </div>
+  );
+}
 
 export default function MultiDebtAllocationPanel({
   idPrefix = 'multi-debt',

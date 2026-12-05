@@ -14,7 +14,7 @@ import { useNavigate } from 'react-router-dom';
 import { formatNumber, formatCurrency, formatAmountWithSymbol } from '../utils/format';
 import { consumeCurrencyLots, createCurrencyLot, stringifyLotConsumption } from '../db/currencyLots.js';
 import { addAnchorTemplateWithCurrentInstances, syncAnchorTemplateCurrentInstances } from '../db/anchorRecurrence.js';
-import { getPersonalExpensePortion, isBudgetIncomeTransaction } from '../db/transactionApplications.js';
+import { getPersonalExpensePortion, getBudgetIncomePortion } from '../db/transactionApplications.js';
 import { addSavingsContributionInTransaction, syncSavingsContributionPeriods } from '../db/savingsContributions.js';
 import { getCurrentGoalPeriod, syncSpendingGoalPeriods } from '../db/spendingGoals.js';
 import { Plus, Pencil, Archive, ArchiveRestore, Trash2, Check, ChevronDown, ChevronUp, MoreHorizontal } from 'lucide-react';
@@ -139,8 +139,8 @@ export default function BudgetScreen() {
   // Ingresos reales de este mes
   const thisMonthIncomes = transactions.filter(t => {
     const d = new Date(t.date);
-    return d >= startOfMonth && d <= endOfMonth && isBudgetIncomeTransaction(t);
-  });
+    return d >= startOfMonth && d <= endOfMonth;
+  }).map(getBudgetIncomePortion).filter(Boolean);
   const totalIngresosMes = thisMonthIncomes.reduce((sum, t) => sum + transactionAmountInBase(t), 0);
 
   // Instancias de este mes

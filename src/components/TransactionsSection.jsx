@@ -35,7 +35,8 @@ export function getTransactionActionAvailability(transaction, applicationsInput)
   const hasEditableDebtApps = type === 'OUT' && hasAnyApp && !hasLegacy && apps.every(item => item.targetType === 'DEBT' && !item.isExpenseOrigin);
 
   return {
-    edit: !isTransfer && !isAdjustment && !transaction.receiptId && !hasAnyApp,
+    edit: !isTransfer && !isAdjustment && !transaction.receiptId && !hasLegacy
+      && (!hasAnyApp || apps.some(app => app.incomeRemainderAction)),
     link: !thirdPartyPaid && !isTransfer && !isAdjustment && !hasAnyApp,
     editLinks: !thirdPartyPaid && hasEditableDebtApps,
     unlink: hasAnyApp && !hasLegacy,
@@ -85,6 +86,7 @@ export default function TransactionsSection({
   ];
 
   const [editingTx, setEditingTx] = useState(null);
+  const editingIncomeRemainder = editingTx && applications.some(app => app.transactionId === editingTx.id && app.incomeRemainderAction);
   const [editDesc, setEditDesc] = useState('');
   const [editPayer, setEditPayer] = useState(emptyThirdPartyPayment);
   const baseCurrency = useLiveQuery(() => db.app_config.get('baseCurrency'))?.value;
@@ -238,7 +240,7 @@ export default function TransactionsSection({
     const amt = parseFloat(editAmount);
     if (isNaN(amt) || amt <= 0) { alert('Monto inválido'); return; }
 
-    const saved = await onUpdateTransaction(editingTx.id, {
+    const saved = await onUpdateTransaction(editingTx.id, editingIncomeRemainder ? { description: editDesc.trim() } : {
       ...(editOperationFee ? { feeConfig: editOperationFee } : {}),
       ...(editingTx.paymentOrigin === 'THIRD_PARTY' ? { thirdPartyId: editPayer.id, currency: editPayer.currency, manualBaseAmount: getManualBaseAmount({ amount: amt, payment: editPayer, baseCurrency, currencies: dbCurrencies }) } : {}),
       description: editDesc.trim(),
@@ -271,7 +273,10 @@ export default function TransactionsSection({
   };
 
   const handleUnlink = async transaction => {
-    if (!confirm('¿Desvincular esta transacción de su destino?')) return;
+    const message = getApplications(transaction.id).some(app => app.incomeRemainderAction)
+      ? '¿Desvincular el cobro y revertir el destino del excedente?'
+      : '¿Desvincular esta transacción de su destino?';
+    if (!confirm(message)) return;
     try { await unlinkTransactionApplication(db, transaction.id); }
     catch (error) { alert(error.message || 'No se pudo desvincular.'); }
   };
@@ -403,6 +408,11 @@ export default function TransactionsSection({
               Parte propia · <CurrencyAmount amount={t.personalExpenseRemainder.amount} currencyCode={t.currency} />
             </p>
           )}
+          {t.personalIncomeRemainder && (
+            <p className="mt-0.5 text-[10px] font-mono text-noria-muted">
+              Ingreso libre · <CurrencyAmount amount={t.personalIncomeRemainder.amount} currencyCode={t.currency} />
+            </p>
+          )}
           {rowApplications.length > 0 && (
             <div className="mt-1.5 space-y-1">
               {rowApplications.map((app, appIndex) => {
@@ -411,7 +421,7 @@ export default function TransactionsSection({
                 const appliedRate = getImplicitRate(app);
                 const isMultiCurr = app.sourceCurrency !== app.targetCurrency;
                 const badge = app.kind === 'DEBT_ORIGIN'
-                  ? { label: 'POR COBRAR', color: '#647C78' }
+                  ? { label: targetDebt?.generatedFromIncomeRemainder ? 'SALDO A FAVOR' : 'POR COBRAR', color: '#647C78' }
                   : (app.kind === 'DEBT_PAYMENT' && targetDebt
                     ? (targetDebt.status === 'SETTLED'
                       ? { label: 'SALDADA', color: '#4F8F58' }
@@ -1056,11 +1066,14 @@ export default function TransactionsSection({
                     inputMode="decimal"
                     value={editAmount}
                     onChange={e => setEditAmount(e.target.value)}
-                    disabled={!editFeeConfig && editingTx.paymentOrigin !== 'THIRD_PARTY' && editingTx.currency === lotCurrency}
+                    disabled={editingIncomeRemainder || (!editFeeConfig && editingTx.paymentOrigin !== 'THIRD_PARTY' && editingTx.currency === lotCurrency)}
                     className="muji-input disabled:opacity-60"
                     required
                   />
-                  {!editFeeConfig && editingTx.paymentOrigin !== 'THIRD_PARTY' && editingTx.currency === lotCurrency && (
+                  {editingIncomeRemainder && (
+                    <p className="mt-1 text-[9px] text-noria-muted">Desvincula el ingreso para cambiar su monto o fecha.</p>
+                  )}
+                  {!editingIncomeRemainder && !editFeeConfig && editingTx.paymentOrigin !== 'THIRD_PARTY' && editingTx.currency === lotCurrency && (
                     <p className="mt-1 text-[9px] text-noria-muted">Para cambiar el monto {lotCurrency}, elimina y registra nuevamente.</p>
                   )}
                 </div>
@@ -1069,6 +1082,7 @@ export default function TransactionsSection({
                   <input
                     type="date"
                     value={editDate}
+                    disabled={editingIncomeRemainder}
                     onChange={e => setEditDate(e.target.value)}
                     className="muji-input"
                     required

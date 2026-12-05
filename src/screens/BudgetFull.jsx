@@ -8,7 +8,7 @@ import FAB from '../components/FAB';
 import { ArrowLeft, ChevronLeft, ChevronRight, ChevronDown, ChevronUp, Search, TrendingUp, TrendingDown, Layers, Grid, Pencil } from 'lucide-react';
 import { formatCurrency } from '../utils/format';
 import { convertAmountToBase } from '../utils/currency.js';
-import { getPersonalExpensePortion, isBudgetIncomeTransaction } from '../db/transactionApplications.js';
+import { getPersonalExpensePortion, getBudgetIncomePortion } from '../db/transactionApplications.js';
 
 const MONTH_NAMES_SHORT = ['ENE', 'FEB', 'MAR', 'ABR', 'MAY', 'JUN', 'JUL', 'AGO', 'SEP', 'OCT', 'NOV', 'DIC'];
 const MONTH_NAMES_FULL = [
@@ -264,8 +264,8 @@ export default function BudgetFull() {
 
       const mIncomes = transactions.filter(t => {
         const d = new Date(t.date);
-        return d >= start && d <= end && isBudgetIncomeTransaction(t);
-      });
+        return d >= start && d <= end;
+      }).map(getBudgetIncomePortion).filter(Boolean);
       const mExpenses = transactions.filter(t => {
         const d = new Date(t.date);
         return d >= start && d <= end;

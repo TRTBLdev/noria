@@ -1,3 +1,4 @@
+import { roundMoney } from '../utils/moneyAllocation.js';
 import { getDebtPaidAmountInTransaction, refreshDebtInTransaction } from './transactionApplications.js';
 
 /**
@@ -45,8 +46,8 @@ export async function compensateDebts(db, {
 
     for (const [debt, amount] of [[receivableDebt, recAmt], [payableDebt, payAmt]]) {
       const paid = await getDebtPaidAmountInTransaction(db, debt.id);
-      const remaining = Number(debt.totalAmount || debt.amount || 0) - paid;
-      if (['WRITTEN_OFF', 'CANCELLED', 'SETTLED'].includes(debt.status) || amount > remaining + 0.001) {
+      const remaining = roundMoney(Number(debt.totalAmount || debt.amount || 0) - paid, 8);
+      if (['WRITTEN_OFF', 'CANCELLED', 'SETTLED'].includes(debt.status) || roundMoney(amount, 8) > remaining) {
         throw new Error('La compensación excede el saldo disponible de una de las deudas.');
       }
     }

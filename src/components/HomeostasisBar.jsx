@@ -3,7 +3,7 @@ import { useLiveQuery } from 'dexie-react-hooks';
 import { db } from '../db/db.js';
 import { ChevronUp } from 'lucide-react';
 import { convertAmountToBase } from '../utils/currency.js';
-import { getPersonalExpensePortion, isBudgetIncomeTransaction } from '../db/transactionApplications.js';
+import { getPersonalExpensePortion, getBudgetIncomePortion } from '../db/transactionApplications.js';
 import CurrencyAmount from './CurrencyAmount.jsx';
 
 export default function HomeostasisBar() {
@@ -59,7 +59,7 @@ export default function HomeostasisBar() {
   }) || [];
 
   const outTransactions = allMonthTransactions.map(getPersonalExpensePortion).filter(Boolean);
-  const inTransactions = allMonthTransactions.filter(isBudgetIncomeTransaction);
+  const inTransactions = allMonthTransactions.map(getBudgetIncomePortion).filter(Boolean);
 
   const realIncomeMonth = inTransactions.reduce((sum, t) => {
     const amtBase = t.baseCurrency === baseCurrency && Number.isFinite(t.baseAmount)

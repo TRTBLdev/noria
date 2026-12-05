@@ -79,6 +79,7 @@ export default function DebtsScreen() {
             note: application.note,
             isLegacy: application.isLegacy,
             compensationGroupId: application.compensationGroupId,
+            incomeRemainderAction: application.incomeRemainderAction,
           };
         });
       const paidAmount = payments.reduce((sum, payment) => sum + payment.amountPaid, 0);
@@ -383,6 +384,7 @@ export default function DebtsScreen() {
       await db.transaction('rw', [db.debts, db.anchors], async () => {
         const current = await db.debts.get(debtId);
         if (current?.hasExpenseOrigins) throw new Error('Desvincula primero los gastos de esta deuda.');
+        if (current?.generatedFromIncomeRemainder) throw new Error('Desvincula primero el ingreso que originó el saldo a favor.');
         if (current?.generatedFromThirdPartyExpense) throw new Error('Elimina la deuda desde su gasto o ticket.');
         await db.anchors.filter(a => a.debtId === debtId).delete();
         await db.debts.delete(debtId);
@@ -503,7 +505,7 @@ export default function DebtsScreen() {
           </div>
 
           <div className="flex items-center gap-0.5 shrink-0 self-center">
-            {!debt.generatedFromThirdPartyExpense && !debt.hasExpenseOrigins && <>
+            {!debt.generatedFromThirdPartyExpense && !debt.generatedFromIncomeRemainder && !debt.hasExpenseOrigins && <>
               <button
                 type="button"
                 onClick={(e) => { e.stopPropagation(); setEditingDebt(debt); }}
@@ -740,7 +742,7 @@ export default function DebtsScreen() {
                                 onClick={async () => {
                                   const message = payment.compensationGroupId
                                     ? '¿Revertir la compensación en ambas deudas?'
-                                    : '¿Desvincular este pago de la deuda?';
+                                    : (payment.incomeRemainderAction ? '¿Desvincular el cobro y revertir el destino del excedente?' : '¿Desvincular este pago de la deuda?');
                                   if (!confirm(message)) return;
                                   try {
                                     if (payment.compensationGroupId) await unlinkDebtCompensation(db, payment.compensationGroupId);

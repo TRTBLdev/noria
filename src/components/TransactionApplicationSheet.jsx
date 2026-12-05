@@ -8,13 +8,14 @@ import {
   applyExpenseReceivable,
   isOpenReceivable,
   isPersonalExpenseTransaction,
+  resolveApplicationEquivalent,
   applyTransactionToMultipleDebts,
 } from '../db/transactionApplications.js';
-import { buildMultiDebtDestination } from '../utils/debtAllocation.js';
+import { buildMultiDebtDestination, getIncomeDebtRemainder, INCOME_REMAINDER_ACTIONS } from '../utils/debtAllocation.js';
 import { ThirdPartyPicker } from './ThirdPartyPaymentFields.jsx';
 import { getCurrencyDecimals, roundMoney } from '../utils/moneyAllocation.js';
 import CurrencyAmount from './CurrencyAmount.jsx';
-import MultiDebtAllocationPanel, { createEmptyMultiDebtState } from './MultiDebtAllocationPanel.jsx';
+import MultiDebtAllocationPanel, { createEmptyMultiDebtState, IncomeRemainderChoice } from './MultiDebtAllocationPanel.jsx';
 import {
   FormActions,
   FormField,
@@ -54,6 +55,7 @@ export default function TransactionApplicationSheet({
   const [receivableEquivalent, setReceivableEquivalent] = useState('');
   const [selectedThirdPartyId, setSelectedThirdPartyId] = useState('');
   const [multiDebtState, setMultiDebtState] = useState(createEmptyMultiDebtState);
+  const [incomeRemainderAction, setIncomeRemainderAction] = useState('');
   const [manualTargetAmount, setManualTargetAmount] = useState('');
   const [error, setError] = useState('');
   const [saving, setSaving] = useState(false);
@@ -184,15 +186,15 @@ export default function TransactionApplicationSheet({
         const credit = virtualCreditByDebtId[debt.id] || 0;
         const total = Number(debt.totalAmount || debt.amount || 0);
         const adjustedPaid = Math.max(0, (Number(debt.paidAmount) || 0) - credit);
-        const remaining = Math.max(0, total - adjustedPaid);
+        const remaining = Math.max(0, roundMoney(total - adjustedPaid, 8));
         return {
           ...debt,
           paidAmount: adjustedPaid,
           remaining,
-          status: remaining > 0.001 ? 'ACTIVE' : debt.status,
+          status: remaining > 0 ? 'ACTIVE' : debt.status,
         };
       })
-      .filter(debt => debt.remaining > 0.001);
+      .filter(debt => debt.remaining > 0);
   }, [debts, selectedThirdPartyId, virtualCreditByDebtId]);
 
   const thirdPartiesWithOpenPayables = useMemo(() => {
@@ -211,20 +213,44 @@ export default function TransactionApplicationSheet({
     || sourceDefinition?.baseRelation === 'PARITY';
   const targetUsesBaseEquivalent = selectedTarget?.currency === baseCurrency
     || targetDefinition?.baseRelation === 'PARITY';
+  const isIncomingDebt = targetType === 'DEBT' && selectedTransaction?.type === 'IN' && selectedDebt?.type === 'COBRAR';
   const needsManual = !isOutgoingDebtMode && selectedTransaction && selectedTarget
     && selectedTransaction.currency !== selectedTarget.currency
-    && selectedTransaction.invoiceCurrency !== selectedTarget.currency
+    && !(selectedTransaction.invoiceCurrency === selectedTarget.currency && Number(selectedTransaction.invoiceSettlementAmount) > 0)
     && (targetType === 'DEBT' || !(sourceHasBaseEquivalent && targetUsesBaseEquivalent));
 
   useEffect(() => {
-    if (!isOpen || !needsManual || manualTargetAmount) return;
+    if (!isOpen || !needsManual || manualTargetAmount || isIncomingDebt) return;
     if (targetType === 'DEBT' && selectedDebt) {
       const suggestedAmount = pendingAnchor ? pendingAnchor.amount : (debtRemaining > 0 ? debtRemaining : null);
       if (suggestedAmount != null && suggestedAmount > 0) {
         setManualTargetAmount(suggestedAmount.toFixed(2));
       }
     }
-  }, [isOpen, needsManual, targetType, selectedDebt, pendingAnchor, debtRemaining, manualTargetAmount]);
+  }, [isOpen, needsManual, targetType, selectedDebt, pendingAnchor, debtRemaining, manualTargetAmount, isIncomingDebt]);
+
+  useEffect(() => {
+    setIncomeRemainderAction('');
+  }, [isOpen, selectedTransaction?.id, targetType, selectedDebt?.id, manualTargetAmount]);
+
+  let incomeSplit = null;
+  if (isIncomingDebt && (!needsManual || Number(manualTargetAmount) > 0)) {
+    try {
+      const equivalent = resolveApplicationEquivalent({
+        transaction: selectedTransaction, targetCurrency: selectedDebt.currency,
+        manualTargetAmount, baseCurrency, currencies,
+      });
+      incomeSplit = getIncomeDebtRemainder(equivalent, debtRemaining, currencies);
+    } catch {
+      // The submit path reports an unavailable equivalent.
+    }
+  }
+  const incomePerson = incomeSplit ? thirdParties.find(person => person.id === selectedDebt.thirdPartyId) : null;
+  const canSubmitIncomeSplit = !incomeSplit || (
+    incomeSplit.sourceAmount > 0 && incomeSplit.remainderSource > 0
+    && (incomeRemainderAction === INCOME_REMAINDER_ACTIONS.FREE_INCOME
+      || (incomeRemainderAction === INCOME_REMAINDER_ACTIONS.CREATE_PAYABLE && incomePerson))
+  );
 
   if (!isOpen) return null;
 
@@ -235,6 +261,7 @@ export default function TransactionApplicationSheet({
   const handleSubmit = async event => {
     event.preventDefault();
     setError('');
+    if (saving || !canSubmitIncomeSplit) return;
     if (!selectedTransaction) { setError('Selecciona una transacción.'); return; }
     setSaving(true);
     try {
@@ -276,6 +303,7 @@ export default function TransactionApplicationSheet({
             ? APPLICATION_KINDS.DEBT_PAYMENT
             : APPLICATION_KINDS.GOAL_PROGRESS,
           manualTargetAmount: manualTargetAmount ? Number(manualTargetAmount) : null,
+          remainderAction: incomeSplit ? incomeRemainderAction : undefined,
           baseCurrency,
           currencies,
         });
@@ -312,6 +340,7 @@ export default function TransactionApplicationSheet({
               value={transactionId}
               onChange={event => {
                 setTransactionId(event.target.value);
+                setManualTargetAmount('');
                 setExpenseShare(null);
                 resetReceivableDestination();
                 if (presetTargetId) {
@@ -447,19 +476,27 @@ export default function TransactionApplicationSheet({
 
             {needsManual && (
               <FormField
-                label={`Equivalente (${selectedTarget?.currency || ''})`}
+                label={`${isIncomingDebt ? 'Equivalente del ingreso completo' : 'Equivalente'} (${selectedTarget?.currency || ''})`}
                 htmlFor="application-equivalent"
                 hint={
-                  targetType === 'DEBT' && pendingAnchor
+                  isIncomingDebt ? 'Indica cuánto equivale el depósito completo en la moneda de la deuda.'
+                    : targetType === 'DEBT' && pendingAnchor
                     ? `Sugerido: ${pendingAnchor.installmentNumber === 0 ? 'Inicial' : `Cuota ${pendingAnchor.installmentNumber}`} (${pendingAnchor.amount.toFixed(2)} ${selectedTarget?.currency || ''})`
                     : (targetType === 'DEBT' && debtRemaining != null
                       ? `Sugerido: saldo restante (${debtRemaining.toFixed(2)} ${selectedTarget?.currency || ''})`
                       : 'La tasa implícita se guardará con ambos montos')
                 }
               >
-                <NumberInput id="application-equivalent" value={manualTargetAmount} onChange={event => setManualTargetAmount(event.target.value)} step="0.01" required />
+                <NumberInput id="application-equivalent" value={manualTargetAmount} onChange={event => setManualTargetAmount(event.target.value)} step={isIncomingDebt ? 1 / 10 ** getCurrencyDecimals(selectedTarget.currency, currencies) : '0.01'} required />
               </FormField>
             )}
+            {incomeSplit && (incomeSplit.sourceAmount > 0 && incomeSplit.remainderSource > 0 ? (
+              <IncomeRemainderChoice split={incomeSplit} sourceCurrency={selectedTransaction.currency}
+                debtCurrency={selectedDebt.currency} person={incomePerson} value={incomeRemainderAction}
+                onChange={action => { setIncomeRemainderAction(action); setError(''); }} />
+            ) : (
+              <p className="text-[12px] text-[#9F2F2D]">Revisa el equivalente. El reparto es menor que la unidad mínima de la moneda del ingreso.</p>
+            ))}
             {manualTargetAmount && selectedTransaction && (
               <p className="font-mono text-[10px] text-noria-muted">
                 Tasa implícita: {(Number(selectedTransaction.amount) / Number(manualTargetAmount)).toFixed(6)} {selectedTransaction.currency}/{selectedTarget?.currency}
@@ -469,7 +506,8 @@ export default function TransactionApplicationSheet({
         )}
 
         {error && <p className="text-[12px] text-[#9F2F2D]">{error}</p>}
-        <FormActions primaryLabel={saving ? 'Guardando...' : (editMode ? 'Guardar reparto' : 'Vincular')} />
+        <FormActions primaryLabel={saving ? 'Guardando...' : (editMode ? 'Guardar reparto' : 'Vincular')}
+          isSubmitting={saving} primaryDisabled={!canSubmitIncomeSplit} />
       </form>
     </FormSheet>
   );

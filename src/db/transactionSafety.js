@@ -235,9 +235,16 @@ export async function updateTransactionSafely(db, transactionId, updatedFields) 
       await writeThirdPartyExpense(db, { amount, currency, thirdPartyId, description, date, tagId, manualBaseAmount }, original);
       return;
     }
-    const applicationCount = await db.transaction_applications.where('transactionId').equals(transactionId).count();
+    const applications = await db.transaction_applications.where('transactionId').equals(transactionId).toArray();
+    const applicationCount = applications.length;
     if (applicationCount > 0 && updatedFields.amount !== undefined && updatedFields.amount !== original?.amount) {
       throw new Error('Desvincula la transacción antes de cambiar su monto.');
+    }
+    if (original && applications.some(app => app.incomeRemainderAction)) {
+      const changesFinancialFields = Object.keys(updatedFields).some(key => key !== 'description'
+        && (key === 'date' ? new Date(updatedFields.date).getTime() !== new Date(original.date).getTime()
+          : updatedFields[key] !== original[key]));
+      if (changesFinancialFields) throw new Error('Desvincula el ingreso antes de cambiar los datos del cobro o del excedente.');
     }
     if (original?.receiptId && updatedFields.amount !== undefined && updatedFields.amount !== original.amount) {
       throw new Error('El monto de un fragmento de factura no se edita de forma aislada.');

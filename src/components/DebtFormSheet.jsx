@@ -267,6 +267,7 @@ export default function DebtFormSheet({
         if (isEdit) {
           const current = await db.debts.get(debt.id);
           if (current?.hasExpenseOrigins) throw new Error('Modifica el importe desde los gastos vinculados.');
+          if (current?.generatedFromIncomeRemainder) throw new Error('Corrige el saldo a favor desde el ingreso que lo originó.');
           if (current?.generatedFromThirdPartyExpense) throw new Error('Edita la deuda desde su gasto o ticket.');
           // Update existing debt
           await db.debts.update(debt.id, {

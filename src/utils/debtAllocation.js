@@ -1,11 +1,26 @@
 import { getCurrencyDecimals, roundMoney } from './moneyAllocation.js';
 
-const EPSILON = 0.001;
-
 const toNumber = value => {
   const parsed = Number(value);
   return Number.isFinite(parsed) ? parsed : 0;
 };
+
+export const INCOME_REMAINDER_ACTIONS = {
+  CREATE_PAYABLE: 'CREATE_PAYABLE',
+  FREE_INCOME: 'FREE_INCOME',
+};
+
+export function getIncomeDebtRemainder(equivalent, remainingAmount, currencies = []) {
+  const targetAmount = roundMoney(remainingAmount, 8);
+  if (targetAmount <= 0 || roundMoney(equivalent.targetAmount, 8) <= targetAmount) return null;
+
+  const sourceDecimals = getCurrencyDecimals(equivalent.sourceCurrency, currencies);
+  const sameCurrency = equivalent.sourceCurrency === equivalent.targetCurrency;
+  const appliedRate = sameCurrency ? 1 : equivalent.sourceAmount / equivalent.targetAmount;
+  const sourceAmount = sameCurrency ? targetAmount : roundMoney(targetAmount * appliedRate, sourceDecimals);
+  const remainderSource = roundMoney(equivalent.sourceAmount - sourceAmount, sourceDecimals);
+  return { sourceAmount, targetAmount, remainderSource, appliedRate };
+}
 
 export function getDebtRemainingAmount(debt) {
   if (!debt) return 0;
@@ -26,7 +41,7 @@ export function sortDebtsFifo(debts = []) {
       debt
       && debt.type === 'PAGAR'
       && !['SETTLED', 'WRITTEN_OFF', 'CANCELLED'].includes(debt.status)
-      && getDebtRemainingAmount(debt) > EPSILON
+      && roundMoney(getDebtRemainingAmount(debt), 8) > 0
     ))
     .sort((left, right) => {
       const leftTime = left.createdAt ? new Date(left.createdAt).getTime() : 0;
@@ -127,8 +142,8 @@ export function computeFifoAllocation({
     totalAllocatedUnits += allocatedUnits;
 
     const projectedRemaining = roundMoney(Math.max(0, remaining - targetAmount), targetDecimals);
-    const exceedsDebt = targetAmount > remaining + EPSILON;
-    const willSettle = !exceedsDebt && targetAmount > 0 && projectedRemaining <= EPSILON;
+    const exceedsDebt = targetAmount > remaining;
+    const willSettle = !exceedsDebt && targetAmount > 0 && projectedRemaining === 0;
 
     return {
       debtId,
@@ -261,7 +276,7 @@ export function validateMultiDebtAllocation({
     if (targetAmount <= 0) {
       throw new Error(`Indica la tasa o el monto reconocido para "${debt.description}".`);
     }
-    if (targetAmount > remaining + EPSILON) {
+    if (targetAmount > remaining) {
       throw new Error(
         `El abono (${targetAmount.toFixed(targetDecimals)} ${debt.currency}) excede el saldo de "${debt.description}" (${remaining.toFixed(targetDecimals)} ${debt.currency}).`
       );

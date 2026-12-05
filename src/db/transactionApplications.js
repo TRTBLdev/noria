@@ -1,6 +1,6 @@
 import { reparentExpenseFee } from './operationFees.js';
 import { convertAmountToBase, getParityUnitsPerBase } from '../utils/currency.js';
-import { validateMultiDebtAllocation } from '../utils/debtAllocation.js';
+import { getIncomeDebtRemainder, INCOME_REMAINDER_ACTIONS, validateMultiDebtAllocation } from '../utils/debtAllocation.js';
 import { allocateAmount, distributeLotConsumptions, getCurrencyDecimals, roundMoney } from '../utils/moneyAllocation.js';
 import { consumeCurrencyLots, createCurrencyLot, parseLotConsumption, stringifyLotConsumption } from './currencyLots.js';
 import { findGoalPeriodForDate, refreshGoalPeriodInTransaction } from './spendingGoals.js';
@@ -33,12 +33,22 @@ export function isBudgetIncomeTransaction(transaction) {
   return transaction?.type === 'IN' && !['LOAN_PROCEEDS', 'DEBT_PAYMENT'].includes(transaction.cashflowKind);
 }
 
+export function getBudgetIncomePortion(transaction) {
+  if (isBudgetIncomeTransaction(transaction)) return transaction;
+  if (transaction?.type !== 'IN' || !transaction.personalIncomeRemainder) return null;
+  return { ...transaction, ...transaction.personalIncomeRemainder, debtId: null };
+}
+
 export function isOpenReceivable(debt) {
   return debt?.type === 'COBRAR' && !['SETTLED', 'WRITTEN_OFF', 'CANCELLED'].includes(debt.status)
     && roundMoney(Number(debt.totalAmount || debt.amount || 0) - Number(debt.paidAmount || 0), 8) > 0;
 }
 
 function getDebtTotal(debt, applications) {
+  if (debt.generatedFromIncomeRemainder) {
+    return roundMoney(applications.filter(app => app.kind === APPLICATION_KINDS.DEBT_ORIGIN)
+      .reduce((sum, app) => sum + Number(app.targetAmount || 0), 0), 8);
+  }
   if (!debt.generatedFromReceipt && debt.expenseOriginPrincipal == null) {
     return Number(debt.totalAmount || debt.amount || 0);
   }
@@ -61,6 +71,9 @@ export async function assertDebtOriginRemoval(database, debtId, removedIds) {
     throw new Error('El nuevo total no cubre los cobros registrados. Desvincula primero el cobro o la compensación.');
   }
   if (!accumulatesExpenses && payments.length > 0) {
+    if (debt.generatedFromIncomeRemainder) {
+      throw new Error('El saldo a favor ya se utilizó. Desvincula primero sus gastos o compensaciones.');
+    }
     throw new Error('La deuda originada ya tiene cobros registrados. Reviértelos antes de separar su origen.');
   }
 }
@@ -209,6 +222,7 @@ export async function addApplicationInTransaction(database, {
   currencies = [],
   periodId = null,
   isExpenseOrigin = false,
+  incomeRemainderAction = null,
 }) {
   if (transaction?.isOperationFee || transaction?.isTransferFee) {
     throw new Error('La comisión se gestiona desde la operación principal.');
@@ -280,6 +294,7 @@ export async function addApplicationInTransaction(database, {
         const error = new Error(`El equivalente excede el saldo de la deuda por ${(equivalent.targetAmount - remaining).toFixed(2)} ${debt.currency}. Divide la transacción.`);
         error.code = 'DEBT_OVERPAYMENT';
         error.remainingAmount = remaining;
+        error.equivalent = equivalent;
         throw error;
       }
     }
@@ -298,6 +313,7 @@ export async function addApplicationInTransaction(database, {
       kind,
       ...equivalent,
       ...(isExpenseOrigin ? { isExpenseOrigin } : {}),
+      ...(incomeRemainderAction ? { incomeRemainderAction } : {}),
       appliedRate: resolvedAppliedRate,
       allocationOrder,
       previousCashflowKind: firstPrev?.previousCashflowKind ?? (transaction.cashflowKind || null),
@@ -510,6 +526,8 @@ export async function applyExistingTransaction(database, options) {
     database.anchors,
     database.spending_goals,
     database.spending_goal_periods,
+    database.third_parties,
+    database.currencies,
   ];
   return database.transaction('rw', tables, async () => {
     const transaction = await database.transactions.get(options.transactionId);
@@ -517,13 +535,87 @@ export async function applyExistingTransaction(database, options) {
     if (transaction.paymentOrigin === 'THIRD_PARTY') {
       throw new Error('Edita el gasto o ticket para cambiar su asignación.');
     }
-    return addApplicationInTransaction(database, { ...options, transaction });
+    try {
+      return await addApplicationInTransaction(database, { ...options, transaction });
+    } catch (error) {
+      if (error.code !== 'DEBT_OVERPAYMENT' || transaction.type !== 'IN'
+          || transaction.receiptId || transaction.splitGroupId) throw error;
+
+      const debt = await database.debts.get(options.targetId);
+      if (debt?.type !== 'COBRAR' || error.remainingAmount <= 0) throw error;
+      const currencies = options.currencies?.length ? options.currencies : await database.currencies.toArray();
+      const { equivalent } = error;
+      const split = getIncomeDebtRemainder(equivalent, error.remainingAmount, currencies);
+      if (!split || !positive(split.sourceAmount) || !positive(split.remainderSource)) {
+        throw new Error('El reparto no se puede representar con la precisión de la moneda del ingreso. Revisa el equivalente.');
+      }
+      if (!Object.values(INCOME_REMAINDER_ACTIONS).includes(options.remainderAction)) {
+        error.message = 'El ingreso supera el saldo pendiente. Elige el destino del excedente.';
+        throw error;
+      }
+
+      const createPayable = options.remainderAction === INCOME_REMAINDER_ACTIONS.CREATE_PAYABLE;
+      const person = createPayable && debt.thirdPartyId ? await database.third_parties.get(debt.thirdPartyId) : null;
+      if (createPayable && !person) throw new Error('Asigna un tercero a la deuda por cobrar para guardar el saldo a su favor.');
+
+      const payment = await addApplicationInTransaction(database, {
+        transaction,
+        targetType: APPLICATION_TARGETS.DEBT,
+        targetId: debt.id,
+        kind: APPLICATION_KINDS.DEBT_PAYMENT,
+        sourceAmountOverride: split.sourceAmount,
+        targetAmountOverride: split.targetAmount,
+        rateSourceOverride: equivalent.rateSource,
+        appliedRate: split.appliedRate,
+        allocationOrder: 1,
+        incomeRemainderAction: options.remainderAction,
+        note: options.note,
+      });
+
+      if (!createPayable) {
+        const baseAmount = positive(transaction.baseAmount) && transaction.baseCurrency
+          ? allocateAmount(transaction.baseAmount, [split.sourceAmount, split.remainderSource], 6)[1]
+          : null;
+        await database.transactions.update(transaction.id, {
+          personalIncomeRemainder: { amount: split.remainderSource, baseAmount, tagId: transaction.tagId ?? null },
+        });
+        return payment;
+      }
+
+      const payableId = await database.debts.add({
+        type: 'PAGAR',
+        thirdPartyId: person.id,
+        description: `Saldo a favor de ${person.name}`,
+        currency: transaction.currency,
+        amount: split.remainderSource,
+        totalAmount: split.remainderSource,
+        paidAmount: 0,
+        status: 'ACTIVE',
+        generatedFromIncomeRemainder: true,
+        dueDate: null,
+        createdAt: transaction.date || new Date(),
+      });
+      await addApplicationInTransaction(database, {
+        transaction,
+        targetType: APPLICATION_TARGETS.DEBT,
+        targetId: payableId,
+        kind: APPLICATION_KINDS.DEBT_ORIGIN,
+        sourceAmountOverride: split.remainderSource,
+        targetAmountOverride: split.remainderSource,
+        rateSourceOverride: 'SAME_CURRENCY',
+        allocationOrder: 2,
+        allowMultiple: true,
+      });
+      return payment;
+    }
   });
 }
 
 export async function unlinkApplicationsInTransaction(database, transactionId, { applicationId = null } = {}) {
   const allApps = await database.transaction_applications.where('transactionId').equals(transactionId).toArray();
-  const toRemove = applicationId != null ? allApps.filter(item => item.id === applicationId) : allApps;
+  const selected = applicationId != null ? allApps.filter(item => item.id === applicationId) : allApps;
+  const groupedIncome = allApps.some(app => app.incomeRemainderAction);
+  const toRemove = selected.length && groupedIncome ? allApps : selected;
   if (toRemove.length === 0) return false;
   if (toRemove.some(item => item.isLegacy)) {
     throw new Error('Este vínculo heredado no puede separarse de forma segura.');
@@ -544,7 +636,8 @@ export async function unlinkApplicationsInTransaction(database, transactionId, {
   )];
   for (const debtId of affectedDebtIds) {
     const refreshed = await refreshDebtInTransaction(database, debtId);
-    if ((refreshed?.generatedFromReceipt || refreshed?.generatedFromExpense) && refreshed.totalAmount === 0 && refreshed.paidAmount === 0) {
+    if ((refreshed?.generatedFromReceipt || refreshed?.generatedFromExpense || refreshed?.generatedFromIncomeRemainder)
+        && refreshed.totalAmount === 0 && refreshed.paidAmount === 0) {
       await database.anchors.filter(anchor => anchor.debtId === debtId).delete();
       await database.debts.delete(debtId);
     }
@@ -576,6 +669,7 @@ export async function unlinkApplicationsInTransaction(database, transactionId, {
         applicationCount: 0,
         cashflowKind: restoredCashflowKind,
         ...(first.isExpenseOrigin ? { personalExpenseRemainder: null } : {}),
+        ...(groupedIncome ? { personalIncomeRemainder: null } : {}),
         tagId: first.previousTagId ?? tx.tagId ?? null,
         pillar: first.previousPillar ?? tx.pillar ?? null,
       });
