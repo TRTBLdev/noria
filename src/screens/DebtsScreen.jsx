@@ -9,6 +9,7 @@ import DebtFormSheet from '../components/DebtFormSheet.jsx';
 import DebtPaymentSheet from '../components/DebtPaymentSheet.jsx';
 import TransactionApplicationSheet from '../components/TransactionApplicationSheet.jsx';
 import DebtCompensationSheet from '../components/DebtCompensationSheet.jsx';
+import CompensationBreakdown from '../components/CompensationBreakdown.jsx';
 import MonthFilterBar, { getYearMonthKey } from '../components/MonthFilterBar.jsx';
 import { getImplicitRate, unlinkTransactionApplication } from '../db/transactionApplications.js';
 import { buildConsolidatedPartyCards, buildTopicDebtGroups, debtName, isActiveDebt } from '../utils/debtGrouping.js';
@@ -860,6 +861,15 @@ export default function DebtsScreen() {
                               <p>Sin conversión · pago en {debtCurrency}</p>
                             )}
                           </div>
+                          {payment.compensationGroupId && (
+                            <CompensationBreakdown
+                              groupId={payment.compensationGroupId}
+                              currentDebtId={debt.id}
+                              applications={transactionApplications}
+                              debts={debts}
+                              currencies={dbCurrencies}
+                            />
+                          )}
                           {(payment.compensationGroupId || payment.transactionId != null) && !payment.isLegacy && (
                             <button
                               type="button"
