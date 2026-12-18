@@ -74,6 +74,24 @@ describe('facturas y aplicaciones', () => {
     expect((await db.accounts.get(accountId)).balance).toBeCloseTo(935.65, 8);
   });
 
+  it('mantiene una deuda por persona y recibo con varios artículos y nombre limpio', async () => {
+    const accountId = await db.accounts.add({ currency: 'VES', balance: 100 });
+    const tagId = await db.tags.add({ name: 'Salud', kind: 'EXPENSE', pillar: 'NEED' });
+    const ownerThirdPartyId = await db.third_parties.add({ name: 'Mami' });
+    await createReceiptExpense(db, {
+      description: 'Farmatodo', date: '2026-07-10', accountId, invoiceCurrency: 'VES',
+      taxableBase: 0, exemptBase: 40, taxAmount: 0, paymentAmount: 40,
+      parts: [25, 15].map(baseAmount => ({
+        description: 'Compra ' + baseAmount, baseAmount, taxTreatment: 'EXEMPT',
+        ownerThirdPartyId, tagId, destination: { type: 'CREATE_RECEIVABLE' },
+      })),
+    });
+    const debts = await db.debts.toArray();
+    expect(debts).toHaveLength(1);
+    expect(debts[0]).toMatchObject({ description: 'Farmatodo', totalAmount: 40 });
+    expect((await db.transaction_applications.toArray()).map(a => a.targetId)).toEqual([debts[0].id, debts[0].id]);
+  });
+
   it('cuadra IVA, pago USD, comision, FIFO y una deuda agrupada', async () => {
     const accountId = await db.accounts.add({ name: 'Tarjeta USD', currency: 'USD', balance: 200, isArchived: false });
     const tagId = await db.tags.add({ name: 'Compras', kind: 'EXPENSE', pillar: 'WANT' });

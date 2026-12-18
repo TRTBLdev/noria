@@ -11,7 +11,7 @@ import TransactionApplicationSheet from '../components/TransactionApplicationShe
 import DebtCompensationSheet from '../components/DebtCompensationSheet.jsx';
 import MonthFilterBar, { getYearMonthKey } from '../components/MonthFilterBar.jsx';
 import { getImplicitRate, unlinkTransactionApplication } from '../db/transactionApplications.js';
-import { groupActiveDebtsByPartyAndCurrency } from '../utils/debtGrouping.js';
+import { buildConsolidatedPartyCards, buildTopicDebtGroups, debtName, isActiveDebt } from '../utils/debtGrouping.js';
 import { getCurrencySymbol } from '../utils/format.js';
 import {
   Plus, ChevronDown, ChevronUp,
@@ -19,18 +19,18 @@ import {
   Ban, RotateCcw
 } from 'lucide-react';
 import { CurrencyAmount } from '../components/CurrencyAmount.jsx';
+import { FormSheet } from '../components/FormSystem.jsx';
 
 
 
 export default function DebtsScreen() {
   // UI State
-  const [viewMode, setViewMode] = useState('GROUPED'); // 'GROUPED' | 'LIST'
-  const [expandedPartyGroups, setExpandedPartyGroups] = useState(() => new Set());
-  const [expandedDebtId, setExpandedDebtId] = useState(null);
-  const [expandedSplitGroupId, setExpandedSplitGroupId] = useState(null);
+  const [viewMode, setViewMode] = useState('GROUPED'); // 'GROUPED' | 'TOPIC' | 'LIST'
+  const [toggledCards, setToggledCards] = useState(() => new Set());
+  const [selectedDebtId, setSelectedDebtId] = useState(null);
+  const [showGroups, setShowGroups] = useState(true);
   const [showSettled, setShowSettled] = useState(false);
-  const [showSplits, setShowSplits] = useState(true);
-  const [showCompensations, setShowCompensations] = useState(true);
+  const [showIndividuals, setShowIndividuals] = useState(true);
   const [showAddForm, setShowAddForm] = useState(false);
   const [editingDebt, setEditingDebt] = useState(null);
   const [payingDebt, setPayingDebt] = useState(null);
@@ -77,11 +77,35 @@ export default function DebtsScreen() {
             implicitRate: getImplicitRate(application),
             rateSource: application.rateSource,
             note: application.note,
+            transactionDescription: movement?.description || null,
+            movement,
             isLegacy: application.isLegacy,
             compensationGroupId: application.compensationGroupId,
             incomeRemainderAction: application.incomeRemainderAction,
           };
         });
+      const origins = transactionApplications
+        .filter(application => application.targetType === 'DEBT' && application.targetId === debt.id && application.kind === 'DEBT_ORIGIN')
+        .map(application => {
+          const movement = application.transactionId != null
+            ? transactions.find(transaction => transaction.id === application.transactionId)
+            : null;
+          return {
+            id: application.id,
+            transactionId: application.transactionId,
+            date: movement?.date || application.createdAt,
+            description: movement?.description || (debt.type === 'COBRAR' ? 'Gasto vinculado' : 'Ingreso vinculado'),
+            targetAmount: Number(application.targetAmount) || 0,
+            targetCurrency: application.targetCurrency || debt.currency,
+            sourceAmount: Number(application.sourceAmount) || null,
+            sourceCurrency: application.sourceCurrency || null,
+            implicitRate: getImplicitRate(application),
+            note: application.note,
+            movement,
+            isLegacy: application.isLegacy,
+          };
+        })
+        .sort((a, b) => new Date(a.date) - new Date(b.date) || a.id - b.id);
       const paidAmount = payments.reduce((sum, payment) => sum + payment.amountPaid, 0);
       const totalAmount = debt.totalAmount || debt.amount || 0;
       const remaining = Math.max(0, totalAmount - paidAmount);
@@ -98,10 +122,13 @@ export default function DebtsScreen() {
 
       return {
         ...debt,
+        description: debtName(debt),
+        topic: debt.topic?.trim(),
         paidAmount,
         remaining,
         totalAmount,
         payments,
+        origins,
         thirdParty,
         debtAnchors,
         initialMovement,
@@ -109,57 +136,21 @@ export default function DebtsScreen() {
     });
   }, [debts, transactionApplications, thirdParties, anchors, transactions]);
 
-  // Group active debts by splitGroupId to represent active splits
-  const activeSplits = useMemo(() => {
-    const groups = {};
-    debtsWithPayments.forEach(d => {
-      if (d.splitGroupId && !['SETTLED', 'WRITTEN_OFF'].includes(d.status)) {
-        if (!groups[d.splitGroupId]) {
-          const userTx = transactions.find(t => t.splitGroupId === d.splitGroupId && t.type === 'OUT');
-          const yourPart = userTx ? userTx.amount : 0;
-          
-          groups[d.splitGroupId] = {
-            id: d.splitGroupId,
-            description: d.description ? d.description.replace(' (Split)', '') : 'Gasto Dividido',
-            currency: d.currency,
-            createdAt: d.createdAt || new Date(),
-            totalAmount: 0,
-            paidAmount: 0,
-            remaining: 0,
-            yourPart,
-            participants: []
-          };
-        }
-        groups[d.splitGroupId].totalAmount += d.totalAmount;
-        groups[d.splitGroupId].paidAmount += d.paidAmount;
-        groups[d.splitGroupId].remaining += d.remaining;
-        groups[d.splitGroupId].participants.push(d);
-      }
-    });
-    return Object.values(groups).sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
-  }, [debtsWithPayments, transactions]);
+  const individuals = debtsWithPayments.filter(d => isActiveDebt(d) && !d.topic);
+  const receipt = useLiveQuery(async () => {
+    const debt = debts.find(d => d.id === selectedDebtId);
+    return debt?.splitGroupId ? db.receipts.get(debt.receiptId || debt.splitGroupId) : null;
+  }, [selectedDebtId, debts]);
 
-  // Group active debts by third party to identify compensatable balances
-  const compensatableThirdParties = useMemo(() => {
-    const byParty = {};
-    debtsWithPayments.forEach(d => {
-      if (!d.thirdPartyId || ['SETTLED', 'WRITTEN_OFF'].includes(d.status) || d.remaining <= 0) return;
-      if (!byParty[d.thirdPartyId]) {
-        byParty[d.thirdPartyId] = {
-          thirdParty: d.thirdParty || thirdParties.find(tp => tp.id === d.thirdPartyId) || { id: d.thirdPartyId, name: 'Tercero' },
-          cobrar: [],
-          pagar: [],
-        };
-      }
-      if (d.type === 'COBRAR') {
-        byParty[d.thirdPartyId].cobrar.push(d);
-      } else if (d.type === 'PAGAR') {
-        byParty[d.thirdPartyId].pagar.push(d);
-      }
-    });
+  const partyCards = useMemo(
+    () => buildConsolidatedPartyCards(debtsWithPayments),
+    [debtsWithPayments]
+  );
 
-    return Object.values(byParty).filter(group => group.cobrar.length > 0 && group.pagar.length > 0);
-  }, [debtsWithPayments, thirdParties]);
+  const topicGroups = useMemo(
+    () => buildTopicDebtGroups(debtsWithPayments),
+    [debtsWithPayments]
+  );
 
   // Split into sections
   const cobrar = useMemo(
@@ -170,21 +161,13 @@ export default function DebtsScreen() {
     () => debtsWithPayments.filter(d => d.type === 'PAGAR' && !['SETTLED', 'WRITTEN_OFF'].includes(d.status)),
     [debtsWithPayments]
   );
+  const unassignedActiveDebts = useMemo(
+    () => [...cobrar, ...pagar].filter(d => d.thirdPartyId == null || d.thirdPartyId === ''),
+    [cobrar, pagar]
+  );
 
-  const cobrarItems = useMemo(() => (
-    viewMode === 'GROUPED'
-      ? groupActiveDebtsByPartyAndCurrency(cobrar)
-      : cobrar.map(debt => ({ kind: 'SINGLE', key: `debt-${debt.id}`, debt }))
-  ), [viewMode, cobrar]);
-
-  const pagarItems = useMemo(() => (
-    viewMode === 'GROUPED'
-      ? groupActiveDebtsByPartyAndCurrency(pagar)
-      : pagar.map(debt => ({ kind: 'SINGLE', key: `debt-${debt.id}`, debt }))
-  ), [viewMode, pagar]);
-
-  const togglePartyGroup = key => {
-    setExpandedPartyGroups(current => {
+  const toggleCard = key => {
+    setToggledCards(current => {
       const next = new Set(current);
       if (next.has(key)) next.delete(key);
       else next.add(key);
@@ -390,7 +373,7 @@ export default function DebtsScreen() {
         await db.debts.delete(debtId);
       });
 
-      setExpandedDebtId(null);
+      setSelectedDebtId(null);
     } catch (err) {
       console.error('Error deleting debt:', err);
     }
@@ -422,16 +405,10 @@ export default function DebtsScreen() {
     return instrument ? `${accountLabel} (${instrument.alias || instrument.type})` : accountLabel;
   };
 
-  // ── Render: Debt Row ──
-  const renderDebtRow = (debt, { nested = false } = {}) => {
-    const isExpanded = expandedDebtId === debt.id;
+  // ── Render: Debt Row (opens modal on click) ──
+  const renderDebtRow = (debt, { nested = false, compact = false } = {}) => {
     const badge = getDebtStatusBadge(debt);
-    const pct = debt.totalAmount > 0 ? Math.min(100, (debt.paidAmount / debt.totalAmount) * 100) : 0;
-    const filledBlocks = Math.round(pct / 10);
     const isSplit = !!debt.splitGroupId;
-    const partyCobrar = debt.thirdPartyId ? debtsWithPayments.filter(d => d.thirdPartyId === debt.thirdPartyId && d.type === 'COBRAR' && !['SETTLED', 'WRITTEN_OFF'].includes(d.status) && d.remaining > 0) : [];
-    const partyPagar = debt.thirdPartyId ? debtsWithPayments.filter(d => d.thirdPartyId === debt.thirdPartyId && d.type === 'PAGAR' && !['SETTLED', 'WRITTEN_OFF'].includes(d.status) && d.remaining > 0) : [];
-    const hasOpposing = debt.thirdPartyId && !['SETTLED', 'WRITTEN_OFF'].includes(debt.status) && (debt.type === 'COBRAR' ? partyPagar.length > 0 : partyCobrar.length > 0);
     const nextPendingAnchor = debt.isRecurring
       ? debt.debtAnchors.find(anchor => anchor.status === 'PENDING')
       : null;
@@ -445,6 +422,100 @@ export default function DebtsScreen() {
         : nextPendingAnchor
           ? { label: 'Próxima cuota', date: nextPendingAnchor.nextDueDate }
           : { label: 'Vence', date: debt.dueDate };
+
+    return (
+      <button
+        key={debt.id}
+        type="button"
+        onClick={() => setSelectedDebtId(debt.id)}
+        className={`w-full text-left transition-colors hover:bg-[#1A1A1A]/[0.03] focus-visible:outline ${
+          nested ? 'bg-transparent' : 'border border-[#1A1A1A] bg-transparent'
+        } ${compact ? 'px-4 py-2.5' : 'p-4'}`}
+        id={`debt-${debt.id}`}
+      >
+        <div className="flex items-start justify-between gap-3">
+          <div className="flex-1 min-w-0">
+            <div className="flex items-center gap-1.5 min-w-0 flex-wrap">
+              <p className={`${compact ? 'text-[13px]' : 'text-[14px]'} font-[600] text-noria-text truncate`}>
+                {debt.description}
+              </p>
+              {debt.topic && viewMode !== 'TOPIC' && (
+                <span className="border border-[#1A1A1A]/40 px-1.5 py-0.5 font-mono text-[8px] font-[700] uppercase tracking-[0.08em] text-noria-text/70 shrink-0">
+                  {debt.topic}
+                </span>
+              )}
+              {isSplit && (
+                <span className="border border-[#1A1A1A] px-1.5 py-0.5 font-mono text-[8px] font-[700] uppercase tracking-[0.1em] text-noria-text">
+                  SPLIT
+                </span>
+              )}
+            </div>
+            {!compact ? (
+              <>
+                <div className="mt-1 font-mono text-[10px] uppercase tracking-[0.1em] text-noria-muted flex flex-wrap gap-x-3 gap-y-0.5">
+                  {debt.thirdParty && <span>{debt.thirdParty.name}</span>}
+                  {debt.generatedFromThirdPartyExpense && <span>Generada por gasto</span>}
+                  {debt.isRecurring && (
+                    <span>
+                      {debt.debtAnchors.filter(a => a.status === 'PAID').length}/{debt.numberOfInstallments || debt.debtAnchors.length} cuotas
+                    </span>
+                  )}
+                </div>
+                <div className="mt-1 font-mono text-[9px] uppercase tracking-[0.08em] text-noria-muted flex flex-wrap gap-x-3 gap-y-0.5">
+                  <span>Creada: {formatDate(debt.createdAt)}</span>
+                  <span>
+                    {deadline.date
+                      ? `${deadline.label}: ${formatDate(deadline.date)}`
+                      : deadline.label === 'Saldada' ? 'Saldada' : 'Sin vencimiento'}
+                  </span>
+                </div>
+              </>
+            ) : (
+              <div className="mt-0.5 font-mono text-[9px] uppercase tracking-[0.08em] text-noria-muted flex items-center gap-2">
+                <span style={{ color: debt.type === 'COBRAR' ? '#4F8F58' : '#9F2F2D' }}>
+                  {debt.type === 'COBRAR' ? '↗ Cobrar' : '↙ Pagar'}
+                </span>
+                <span>·</span>
+                <span>{formatDate(debt.createdAt)}</span>
+                {viewMode === 'TOPIC' && !debt.topic && <span>{debt.thirdParty?.name}</span>}
+              </div>
+            )}
+          </div>
+
+          <div className="flex flex-col items-end gap-1 shrink-0">
+            <CurrencyAmount
+              amount={debt.remaining}
+              currencyCode={debt.currency}
+              className={`${compact ? 'text-[13px]' : 'text-[15px]'} font-[700] text-noria-text tabular-nums`}
+            />
+            <span
+              className="border px-1.5 py-0.5 font-mono text-[8px] font-[700] uppercase tracking-[0.1em]"
+              style={{ borderColor: badge.color, color: badge.color }}
+            >
+              {badge.label}
+            </span>
+          </div>
+        </div>
+      </button>
+    );
+  };
+
+  const selectedDebt = useMemo(
+    () => debtsWithPayments.find(d => d.id === selectedDebtId) || null,
+    [debtsWithPayments, selectedDebtId]
+  );
+
+  const renderDebtDetailModal = () => {
+    if (!selectedDebt) return null;
+    const debt = selectedDebt;
+    const badge = getDebtStatusBadge(debt);
+    const pct = debt.totalAmount > 0 ? Math.min(100, (debt.paidAmount / debt.totalAmount) * 100) : 0;
+    const filledBlocks = Math.round(pct / 10);
+    const partyCobrar = debt.thirdPartyId ? debtsWithPayments.filter(d => d.thirdPartyId === debt.thirdPartyId && d.type === 'COBRAR' && isActiveDebt(d)) : [];
+    const partyPagar = debt.thirdPartyId ? debtsWithPayments.filter(d => d.thirdPartyId === debt.thirdPartyId && d.type === 'PAGAR' && isActiveDebt(d)) : [];
+    const hasOpposing = debt.thirdPartyId && !['SETTLED', 'WRITTEN_OFF'].includes(debt.status) && (debt.type === 'COBRAR' ? partyPagar.length > 0 : partyCobrar.length > 0);
+    const group = topicGroups.find(item => item.debts.includes(debt));
+    const groupCross = group && groupCompensation(group, debt.currency);
     const initialMovement = debt.initialMovement;
     const movementBaseAmount = Number(initialMovement?.baseAmount);
     const hasBaseEquivalent = Number.isFinite(movementBaseAmount)
@@ -455,317 +526,399 @@ export default function DebtsScreen() {
       : null;
 
     return (
-      <div
-        key={debt.id}
-        className={nested ? 'relative bg-transparent' : 'relative border border-[#1A1A1A] bg-transparent'}
-        id={`debt-${debt.id}`}
+      <FormSheet
+        title={debt.description}
+        onClose={() => setSelectedDebtId(null)}
       >
-        {/* Compact row */}
-        <div className="flex items-start gap-3 p-4">
-          <button
-            type="button"
-            onClick={() => setExpandedDebtId(isExpanded ? null : debt.id)}
-            className="flex-1 min-w-0 text-left focus:outline-none"
-          >
-            <div className="flex items-center gap-2 min-w-0">
-              <p className="text-[14px] font-[600] text-noria-text truncate">{debt.description}</p>
-              {isSplit && (
-                <span className="border border-[#647C78] px-1.5 py-0.5 font-mono text-[8px] font-[700] uppercase tracking-[0.1em]" style={{ color: '#647C78' }}>
-                  SPLIT
-                </span>
-              )}
-            </div>
-            <div className="mt-1 font-mono text-[10px] uppercase tracking-[0.1em] text-noria-muted flex flex-wrap gap-x-3 gap-y-0.5">
-              {debt.thirdParty && <span>{debt.thirdParty.name}</span>}
-              {debt.generatedFromThirdPartyExpense && <span>Generada por un gasto</span>}
-              {debt.isRecurring && (
-                <span>
-                  {debt.debtAnchors.filter(a => a.status === 'PAID').length}/{debt.numberOfInstallments || debt.debtAnchors.length} cuotas
-                </span>
-              )}
-            </div>
-            <div className="mt-1 font-mono text-[9px] uppercase tracking-[0.08em] text-noria-muted flex flex-wrap gap-x-3 gap-y-0.5">
-              <span>Creada: {formatDate(debt.createdAt)}</span>
-              <span>
-                {deadline.date
-                  ? `${deadline.label}: ${formatDate(deadline.date)}`
-                  : deadline.label === 'Saldada' ? 'Saldada' : 'Sin vencimiento'}
-              </span>
-            </div>
-          </button>
-
-          <div className="flex flex-col items-end gap-1 shrink-0">
-            <CurrencyAmount amount={debt.remaining} currencyCode={debt.currency} className="text-[15px] font-[700] text-noria-text tabular-nums" />
-            <span
-              className="border px-1.5 py-0.5 font-mono text-[8px] font-[700] uppercase tracking-[0.1em]"
-              style={{ borderColor: badge.color, color: badge.color }}
-            >
-              {badge.label}
-            </span>
-          </div>
-
-          <div className="flex items-center gap-0.5 shrink-0 self-center">
-            {!debt.generatedFromThirdPartyExpense && !debt.generatedFromIncomeRemainder && !debt.hasExpenseOrigins && <>
-              <button
-                type="button"
-                onClick={(e) => { e.stopPropagation(); setEditingDebt(debt); }}
-                className="w-7 h-7 flex items-center justify-center text-noria-muted hover:text-noria-text focus:outline-none"
-                title="Editar deuda"
-              >
-                <Pencil size={13} strokeWidth={1.8} />
-              </button>
-              <button
-                type="button"
-                onClick={(e) => { e.stopPropagation(); handleDeleteDebt(debt.id, debt.description); }}
-                className="w-7 h-7 flex items-center justify-center text-noria-muted hover:text-[#9F2F2D] focus:outline-none"
-                title="Eliminar deuda"
-              >
-                <Trash2 size={13} strokeWidth={1.8} />
-              </button>
-            </>}
+        <div className="space-y-5">
+          {/* Top utility bar: Volver + icon actions (Editar / Eliminar) */}
+          <div className="flex items-center justify-between gap-2 pb-3 border-b border-[rgba(26,26,26,0.16)]">
             <button
               type="button"
-              onClick={() => setExpandedDebtId(isExpanded ? null : debt.id)}
-              className="w-7 h-7 flex items-center justify-center text-noria-muted hover:text-noria-text focus:outline-none"
-              title={isExpanded ? 'Colapsar' : 'Expandir'}
+              onClick={() => setSelectedDebtId(null)}
+              className="font-mono text-[10px] font-[700] uppercase tracking-[0.1em] text-noria-muted hover:text-noria-text focus:outline-none"
             >
-              {isExpanded ? <ChevronUp size={14} strokeWidth={1.8} /> : <ChevronDown size={14} strokeWidth={1.8} />}
+              ← Volver
             </button>
-          </div>
-        </div>
-
-        {/* Expanded detail */}
-        {isExpanded && (
-          <div className="border-t border-[rgba(26,26,26,0.16)] px-4 pb-4 pt-3 space-y-4 animate-fade-in">
-            {/* Debt metadata */}
-            <div className="space-y-2">
-              <p className="font-mono text-[10px] font-[700] text-noria-text/60 uppercase tracking-[0.14em]">Datos de la deuda</p>
-              <dl className="grid grid-cols-2 gap-x-4 gap-y-2 border border-[rgba(26,26,26,0.16)] p-3 font-mono text-[10px]">
-                <div>
-                  <dt className="uppercase tracking-[0.08em] text-noria-muted">Tipo</dt>
-                  <dd className="mt-0.5 text-[11px] text-noria-text">{debt.type === 'COBRAR' ? 'Por cobrar' : 'Por pagar'}</dd>
-                </div>
-                <div>
-                  <dt className="uppercase tracking-[0.08em] text-noria-muted">Moneda contractual</dt>
-                  <dd className="mt-0.5 text-[11px] text-noria-text">{debt.currency}</dd>
-                </div>
-                <div>
-                  <dt className="uppercase tracking-[0.08em] text-noria-muted">Monto original</dt>
-                  <dd className="mt-0.5 text-[11px] text-noria-text"><CurrencyAmount amount={debt.totalAmount} currencyCode={debt.currency} /></dd>
-                </div>
-                <div>
-                  <dt className="uppercase tracking-[0.08em] text-noria-muted">{debt.type === 'COBRAR' ? 'Cobrado' : 'Pagado'}</dt>
-                  <dd className="mt-0.5 text-[11px] text-noria-text"><CurrencyAmount amount={debt.paidAmount} currencyCode={debt.currency} /></dd>
-                </div>
-                <div>
-                  <dt className="uppercase tracking-[0.08em] text-noria-muted">Saldo restante</dt>
-                  <dd className="mt-0.5 text-[11px] text-noria-text"><CurrencyAmount amount={debt.remaining} currencyCode={debt.currency} /></dd>
-                </div>
-                <div>
-                  <dt className="uppercase tracking-[0.08em] text-noria-muted">Tercero</dt>
-                  <dd className="mt-0.5 text-[11px] text-noria-text">{debt.thirdParty?.name || 'Sin tercero'}</dd>
-                </div>
-                {debt.status === 'WRITTEN_OFF' && (
-                  <div>
-                    <dt className="uppercase tracking-[0.08em] text-noria-muted">
-                      {debt.type === 'COBRAR' ? 'Fecha de incobrabilidad' : 'Fecha de condonación'}
-                    </dt>
-                    <dd className="mt-0.5 text-[11px] text-noria-text">{formatDate(debt.writtenOffDate)}</dd>
-                  </div>
-                )}
-                <div className="col-span-2">
-                  <dt className="uppercase tracking-[0.08em] text-noria-muted">Modalidad</dt>
-                  <dd className="mt-0.5 text-[11px] text-noria-text">
-                    {debt.isRecurring
-                      ? `${debt.numberOfInstallments || debt.debtAnchors.length} cuotas`
-                      : 'Pago único'}
-                  </dd>
-                </div>
-              </dl>
-            </div>
-
-            {/* Initial financial movement */}
-            <div className="space-y-2">
-              <p className="font-mono text-[10px] font-[700] text-noria-text/60 uppercase tracking-[0.14em]">Movimiento inicial</p>
-              {initialMovement ? (
-                <div className="border border-[rgba(26,26,26,0.16)] p-3 space-y-2">
-                  <div className="flex items-start justify-between gap-3">
-                    <div className="min-w-0">
-                      <p className="font-mono text-[10px] font-[700] uppercase tracking-[0.08em] text-noria-text">
-                        {initialMovement.cashflowKind === 'LOAN_PROCEEDS' ? 'Dinero recibido' : 'Dinero entregado'}
-                      </p>
-                      <p className="mt-0.5 font-mono text-[10px] text-noria-muted truncate">
-                        {getMovementAccountLabel(initialMovement)}
-                      </p>
-                    </div>
-                    <CurrencyAmount
-                      amount={initialMovement.amount}
-                      currencyCode={initialMovement.currency}
-                      className="font-mono text-[12px] font-[700] text-noria-text tabular-nums shrink-0"
-                    />
-                  </div>
-                  <div className="font-mono text-[10px] text-noria-muted space-y-1">
-                    <p>Fecha efectiva: <span className="text-noria-text">{formatDate(initialMovement.date)}</span></p>
-                    {hasBaseEquivalent && (
-                      <p>
-                        Equivalente registrado: <CurrencyAmount amount={movementBaseAmount} currencyCode={initialMovement.baseCurrency || baseCurrency} />
-                      </p>
-                    )}
-                    {Number.isFinite(initialLotRate) && initialLotRate > 0 && (
-                      <p>
-                        Tasa de valoración registrada: <span className="text-noria-text">{formatRate(initialLotRate)} {lotCurrency} por 1 {initialMovement.baseCurrency || baseCurrency}</span>
-                      </p>
-                    )}
-                  </div>
-                </div>
-              ) : (
-                <p className="border border-[rgba(26,26,26,0.16)] p-3 text-[11px] text-noria-muted italic">
-                  Solo se registró el compromiso; no hay un movimiento inicial identificable.
-                </p>
+            <div className="flex items-center gap-1">
+              {!['SETTLED', 'WRITTEN_OFF'].includes(debt.status) && (
+                <button
+                  type="button"
+                  onClick={() => setEditingDebt(debt)}
+                  className="w-8 h-8 flex items-center justify-center text-noria-muted hover:text-noria-text focus:outline-none"
+                  title="Editar deuda"
+                  aria-label="Editar deuda"
+                >
+                  <Pencil size={15} strokeWidth={1.8} />
+                </button>
+              )}
+              {!['SETTLED', 'WRITTEN_OFF'].includes(debt.status)
+                && !debt.generatedFromThirdPartyExpense
+                && !debt.generatedFromIncomeRemainder
+                && !debt.hasExpenseOrigins && (
+                <button
+                  type="button"
+                  onClick={() => handleDeleteDebt(debt.id, debt.description)}
+                  className="w-8 h-8 flex items-center justify-center text-noria-muted hover:text-[#9F2F2D] focus:outline-none"
+                  title="Eliminar deuda"
+                  aria-label="Eliminar deuda"
+                >
+                  <Trash2 size={15} strokeWidth={1.8} />
+                </button>
               )}
             </div>
+          </div>
 
-            {/* Progress bar */}
-            <div className="space-y-2">
-              <div className="flex items-center justify-between gap-3">
-                <p className="font-mono text-[10px] font-[700] text-noria-text/60 uppercase tracking-[0.14em]">Progreso</p>
-                <span className="font-mono text-[11px] font-[700] text-noria-text">{pct.toFixed(0)}%</span>
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5 flex-wrap">
+              <span
+                className="border px-1.5 py-0.5 font-mono text-[8px] font-[700] uppercase tracking-[0.1em]"
+                style={{ borderColor: badge.color, color: badge.color }}
+              >
+                {badge.label}
+              </span>
+              {debt.topic && (
+                <span className="border border-[#1A1A1A]/35 px-1.5 py-0.5 font-mono text-[8px] font-[700] uppercase tracking-[0.08em] text-noria-text/70">
+                  {debt.topic}
+                </span>
+              )}
+            </div>
+            <CurrencyAmount amount={debt.remaining} currencyCode={debt.currency} className="text-[18px] font-[700] text-noria-text tabular-nums" />
+          </div>
+
+          {/* Debt metadata (clean borderless grid) */}
+          <div className="space-y-2">
+            <p className="font-mono text-[10px] font-[700] text-noria-text/60 uppercase tracking-[0.14em]">Datos de la deuda</p>
+            <dl className="grid grid-cols-2 gap-x-4 gap-y-3 py-2 border-y border-[rgba(26,26,26,0.16)] font-mono text-[10px]">
+              <div>
+                <dt className="uppercase tracking-[0.08em] text-noria-muted">Tipo</dt>
+                <dd className="mt-0.5 text-[11px] font-[600] text-noria-text">{debt.type === 'COBRAR' ? 'Por cobrar' : 'Por pagar'}</dd>
               </div>
-              <div className="flex gap-1">
-                {Array.from({ length: 10 }).map((_, idx) => (
-                  <span
-                    key={idx}
-                    className="h-4 flex-1 border border-[#1A1A1A]"
-                    style={{ background: idx < filledBlocks ? '#1A1A1A' : 'transparent' }}
+              <div>
+                <dt className="uppercase tracking-[0.08em] text-noria-muted">Moneda</dt>
+                <dd className="mt-0.5 text-[11px] font-[600] text-noria-text">{debt.currency}</dd>
+              </div>
+              <div>
+                <dt className="uppercase tracking-[0.08em] text-noria-muted">Monto original</dt>
+                <dd className="mt-0.5 text-[11px] font-[600] text-noria-text"><CurrencyAmount amount={debt.totalAmount} currencyCode={debt.currency} /></dd>
+              </div>
+              <div>
+                <dt className="uppercase tracking-[0.08em] text-noria-muted">{debt.type === 'COBRAR' ? 'Cobrado' : 'Pagado'}</dt>
+                <dd className="mt-0.5 text-[11px] font-[600] text-noria-text"><CurrencyAmount amount={debt.paidAmount} currencyCode={debt.currency} /></dd>
+              </div>
+              <div>
+                <dt className="uppercase tracking-[0.08em] text-noria-muted">Saldo restante</dt>
+                <dd className="mt-0.5 text-[11px] font-[600] text-noria-text"><CurrencyAmount amount={debt.remaining} currencyCode={debt.currency} /></dd>
+              </div>
+              <div>
+                <dt className="uppercase tracking-[0.08em] text-noria-muted">Tercero</dt>
+                <dd className="mt-0.5 text-[11px] font-[600] text-noria-text">{debt.thirdParty?.name || 'Sin tercero'}</dd>
+              </div>
+              {debt.status === 'WRITTEN_OFF' && (
+                <div className="col-span-2">
+                  <dt className="uppercase tracking-[0.08em] text-noria-muted">
+                    {debt.type === 'COBRAR' ? 'Fecha de incobrabilidad' : 'Fecha de condonación'}
+                  </dt>
+                  <dd className="mt-0.5 text-[11px] font-[600] text-noria-text">{formatDate(debt.writtenOffDate)}</dd>
+                </div>
+              )}
+              <div className="col-span-2">
+                <dt className="uppercase tracking-[0.08em] text-noria-muted">Modalidad</dt>
+                <dd className="mt-0.5 text-[11px] font-[600] text-noria-text">
+                  {debt.isRecurring
+                    ? `${debt.numberOfInstallments || debt.debtAnchors.length} cuotas`
+                    : 'Pago único'}
+                </dd>
+              </div>
+              {debt.topic && (
+                <div className="col-span-2">
+                  <dt className="uppercase tracking-[0.08em] text-noria-muted">Grupo de deudas</dt>
+                  <dd className="mt-0.5 text-[11px] font-[600] text-noria-text">{debt.topic}</dd>
+                </div>
+              )}
+            </dl>
+          </div>
+
+          {debt.splitGroupId && <section className="space-y-1 text-xs">
+            <h4 className="font-semibold">Recibo · {receipt?.description || debt.description}</h4>
+            {receipt && <p>{formatDate(receipt.date)} · Total <CurrencyAmount amount={receipt.paymentTotal} currencyCode={receipt.paymentCurrency} /></p>}
+            {transactions.filter(t => t.splitGroupId === debt.splitGroupId && t.type === 'OUT' && !t.isOperationFee)
+              .map(t => <div key={t.id} className="flex justify-between gap-2">
+                <span>{t.beneficiaryThirdPartyId ? thirdParties.find(p => p.id === t.beneficiaryThirdPartyId)?.name : 'Tu parte'} · {t.description}</span>
+                <CurrencyAmount amount={t.amount} currencyCode={t.currency} />
+              </div>)}
+            {debtsWithPayments.filter(d => d.splitGroupId === debt.splitGroupId).map(d =>
+              <p key={d.id}>{d.thirdParty?.name} · Pendiente <CurrencyAmount amount={d.remaining} currencyCode={d.currency} /></p>)}
+          </section>}
+          {/* Origin transactions / initial financial movement */}
+          <div className="space-y-2">
+            <p className="font-mono text-[10px] font-[700] text-noria-text/60 uppercase tracking-[0.14em]">
+              {debt.origins?.length > 0 ? `Transacciones de origen (${debt.origins.length})` : 'Movimiento inicial'}
+            </p>
+            {debt.origins?.length > 0 ? (
+              <div className="border border-[rgba(26,26,26,0.16)] divide-y divide-[rgba(26,26,26,0.12)]">
+                {debt.origins.map(origin => {
+                  const isCross = origin.sourceCurrency && origin.sourceCurrency !== origin.targetCurrency;
+                  return (
+                    <div key={origin.id} className="p-3 space-y-1 font-mono text-[10px]">
+                      <div className="flex items-start justify-between gap-3">
+                        <div className="min-w-0">
+                          <p className="text-[11px] font-[600] text-noria-text truncate">{origin.description}</p>
+                          <p className="text-noria-muted truncate">
+                            {formatDate(origin.date)}
+                            {origin.movement ? ` · ${getMovementAccountLabel(origin.movement)}` : ''}
+                          </p>
+                        </div>
+                        <CurrencyAmount
+                          amount={origin.targetAmount}
+                          currencyCode={origin.targetCurrency}
+                          className="text-[11px] font-[700] text-noria-text tabular-nums shrink-0"
+                        />
+                      </div>
+                      {isCross && origin.sourceAmount != null && (
+                        <p className="text-[9px] text-noria-muted">
+                          Movimiento: <CurrencyAmount amount={origin.sourceAmount} currencyCode={origin.sourceCurrency} />
+                          {Number.isFinite(Number(origin.implicitRate)) && Number(origin.implicitRate) > 0
+                            ? ` · Tasa: ${formatRate(origin.implicitRate)}`
+                            : ''}
+                        </p>
+                      )}
+                      {!origin.isLegacy && origin.transactionId != null && (
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            if (!confirm('¿Desvincular esta transacción de origen de la deuda?')) return;
+                            try {
+                              await unlinkTransactionApplication(db, origin.transactionId, { applicationId: origin.id });
+                            } catch (unlinkError) {
+                              alert(unlinkError.message || 'No se pudo desvincular.');
+                            }
+                          }}
+                          className="mt-1 flex items-center gap-1 font-mono text-[8px] uppercase text-[#9F2F2D]"
+                        >
+                          <Unlink size={10} /> Desvincular origen
+                        </button>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            ) : initialMovement ? (
+              <div className="border border-[rgba(26,26,26,0.16)] p-3 space-y-2">
+                <div className="flex items-start justify-between gap-3">
+                  <div className="min-w-0">
+                    <p className="font-mono text-[10px] font-[700] uppercase tracking-[0.08em] text-noria-text">
+                      {initialMovement.cashflowKind === 'LOAN_PROCEEDS' ? 'Dinero recibido' : 'Dinero entregado'}
+                    </p>
+                    <p className="mt-0.5 font-mono text-[10px] text-noria-muted truncate">
+                      {getMovementAccountLabel(initialMovement)}
+                    </p>
+                  </div>
+                  <CurrencyAmount
+                    amount={initialMovement.amount}
+                    currencyCode={initialMovement.currency}
+                    className="font-mono text-[12px] font-[700] text-noria-text tabular-nums shrink-0"
                   />
-                ))}
+                </div>
+                <div className="font-mono text-[10px] text-noria-muted space-y-1">
+                  <p>Fecha efectiva: <span className="text-noria-text">{formatDate(initialMovement.date)}</span></p>
+                  {hasBaseEquivalent && (
+                    <p>
+                      Equivalente registrado: <CurrencyAmount amount={movementBaseAmount} currencyCode={initialMovement.baseCurrency || baseCurrency} />
+                    </p>
+                  )}
+                  {Number.isFinite(initialLotRate) && initialLotRate > 0 && (
+                    <p>
+                      Tasa de valoración registrada: <span className="text-noria-text">{formatRate(initialLotRate)} {lotCurrency} por 1 {initialMovement.baseCurrency || baseCurrency}</span>
+                    </p>
+                  )}
+                </div>
               </div>
-              <div className="font-mono text-[11px] text-noria-muted flex items-center justify-between gap-2">
-                <span>Pagado: <CurrencyAmount amount={debt.paidAmount} currencyCode={debt.currency} /></span>
-                <span>Total: <CurrencyAmount amount={debt.totalAmount} currencyCode={debt.currency} /></span>
+            ) : (
+              <p className="border border-[rgba(26,26,26,0.16)] p-3 text-[11px] text-noria-muted italic">
+                Solo se registró el compromiso; no hay un movimiento inicial identificable.
+              </p>
+            )}
+          </div>
+
+          {/* Progress bar */}
+          <div className="space-y-2">
+            <div className="flex items-center justify-between gap-3">
+              <p className="font-mono text-[10px] font-[700] text-noria-text/60 uppercase tracking-[0.14em]">Progreso</p>
+              <span className="font-mono text-[11px] font-[700] text-noria-text">{pct.toFixed(0)}%</span>
+            </div>
+            <div className="flex gap-1">
+              {Array.from({ length: 10 }).map((_, idx) => (
+                <span
+                  key={idx}
+                  className="h-4 flex-1 border border-[#1A1A1A]"
+                  style={{ background: idx < filledBlocks ? '#1A1A1A' : 'transparent' }}
+                />
+              ))}
+            </div>
+            <div className="font-mono text-[11px] text-noria-muted flex items-center justify-between gap-2">
+              <span>Pagado: <CurrencyAmount amount={debt.paidAmount} currencyCode={debt.currency} /></span>
+              <span>Total: <CurrencyAmount amount={debt.totalAmount} currencyCode={debt.currency} /></span>
+            </div>
+          </div>
+
+          {/* Installment timeline */}
+          {debt.isRecurring && debt.debtAnchors.length > 0 && (
+            <div className="space-y-1.5">
+              <p className="font-mono text-[10px] font-[700] text-noria-text/60 uppercase tracking-[0.14em]">Cuotas programadas</p>
+              <div className="space-y-0">
+                {debt.debtAnchors.map((anchor, idx) => {
+                  const isPaid = anchor.status === 'PAID';
+                  const isPending = anchor.status === 'PENDING';
+                  const anchorDate = new Date(anchor.nextDueDate);
+                  const isOverdue = isPending && anchorDate < new Date();
+                  const prefix = idx === debt.debtAnchors.length - 1 ? 'L─ ' : '├─ ';
+                  const cuotaName = anchor.installmentNumber === 0 ? 'Inicial' : `Cuota ${anchor.installmentNumber || idx + 1}`;
+
+                  return (
+                    <div key={anchor.id} className="flex items-center justify-between gap-2 py-1 font-mono text-[11px]">
+                      <span className="text-noria-muted">{prefix}</span>
+                      <span className={`flex-1 min-w-0 truncate ${isPaid ? 'line-through text-noria-muted' : 'text-noria-text'}`}>
+                        {cuotaName}
+                      </span>
+                      <span className="text-noria-muted text-[10px]">
+                        {formatDate(anchor.nextDueDate)}
+                      </span>
+                      <CurrencyAmount amount={anchor.amount} currencyCode={debt.currency} className="text-noria-text font-[600] tabular-nums" />
+                      <span
+                        className="border px-1 py-0 text-[7px] font-[700] uppercase tracking-[0.08em]"
+                        style={{
+                          borderColor: isPaid ? '#4F8F58' : isOverdue ? '#9F2F2D' : '#C58A14',
+                          color: isPaid ? '#4F8F58' : isOverdue ? '#9F2F2D' : '#C58A14',
+                        }}
+                      >
+                        {isPaid ? 'OK' : isOverdue ? 'VENCIDA' : 'PENDIENTE'}
+                      </span>
+                    </div>
+                  );
+                })}
               </div>
             </div>
+          )}
 
-            {/* Installment timeline (for recurring debts) */}
-            {debt.isRecurring && debt.debtAnchors.length > 0 && (
-              <div className="space-y-1.5">
-                <p className="font-mono text-[10px] font-[700] text-noria-text/60 uppercase tracking-[0.14em]">Cuotas programadas</p>
-                <div className="space-y-0">
-                  {debt.debtAnchors.map((anchor, idx) => {
-                    const isPaid = anchor.status === 'PAID';
-                    const isPending = anchor.status === 'PENDING';
-                    const anchorDate = new Date(anchor.nextDueDate);
-                    const isOverdue = isPending && anchorDate < new Date();
-                    const prefix = idx === debt.debtAnchors.length - 1 ? 'L─ ' : '├─ ';
-                    const cuotaName = anchor.installmentNumber === 0 ? 'Inicial' : `Cuota ${anchor.installmentNumber || idx + 1}`;
-
+          {/* Payment history */}
+          <div className="space-y-1.5">
+            <p className="font-mono text-[10px] font-[700] text-noria-text/60 uppercase tracking-[0.14em]">
+              Historial de pagos ({debt.payments.length})
+            </p>
+            {debt.payments.length === 0 ? (
+              <p className="text-[11px] text-noria-muted italic pl-3">Sin pagos registrados</p>
+            ) : (
+              <div className="space-y-0">
+                {[...debt.payments]
+                  .sort((a, b) => new Date(b.date) - new Date(a.date))
+                  .map((payment, idx) => {
+                    const prefix = idx === debt.payments.length - 1 ? 'L─ ' : '├─ ';
+                    const debtCurrency = payment.currency || debt.currency;
+                    const isMultiCurrencyPayment = payment.paymentCurrency
+                      && payment.paymentCurrency !== debtCurrency;
+                    const hasPaymentRate = Number.isFinite(Number(payment.implicitRate))
+                      && Number(payment.implicitRate) > 0;
                     return (
-                      <div key={anchor.id} className="flex items-center justify-between gap-2 py-1 font-mono text-[11px]">
+                      <div key={payment.id} className="flex items-start gap-2 py-2 font-mono text-[11px]">
                         <span className="text-noria-muted">{prefix}</span>
-                        <span className={`flex-1 min-w-0 truncate ${isPaid ? 'line-through text-noria-muted' : 'text-noria-text'}`}>
-                          {cuotaName}
-                        </span>
-                        <span className="text-noria-muted text-[10px]">
-                          {formatDate(anchor.nextDueDate)}
-                        </span>
-                        <CurrencyAmount amount={anchor.amount} currencyCode={debt.currency} className="text-noria-text font-[600] tabular-nums" />
-                        <span
-                          className="border px-1 py-0 text-[7px] font-[700] uppercase tracking-[0.08em]"
-                          style={{
-                            borderColor: isPaid ? '#4F8F58' : isOverdue ? '#9F2F2D' : '#C58A14',
-                            color: isPaid ? '#4F8F58' : isOverdue ? '#9F2F2D' : '#C58A14',
-                          }}
-                        >
-                          {isPaid ? 'OK' : isOverdue ? 'VENCIDA' : 'PENDIENTE'}
-                        </span>
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-start justify-between gap-3">
+                            <div className="min-w-0">
+                              <p className="text-noria-muted text-[10px]">
+                                {formatDate(payment.date)}
+                                {payment.movement ? ` · ${getMovementAccountLabel(payment.movement)}` : ''}
+                              </p>
+                              <p className="truncate text-noria-text">
+                                {payment.transactionDescription || payment.note || (debt.type === 'COBRAR' ? 'Cobro' : 'Pago')}
+                              </p>
+                              {payment.transactionDescription && payment.note && payment.note !== payment.transactionDescription && (
+                                <p className="truncate text-[9px] text-noria-muted">{payment.note}</p>
+                              )}
+                            </div>
+                            <span className="text-noria-text font-[600] tabular-nums shrink-0">
+                              <CurrencyAmount amount={payment.amountPaid} currencyCode={debtCurrency} />
+                            </span>
+                          </div>
+                          <div className="mt-1 text-[9px] leading-relaxed text-noria-muted">
+                            {isMultiCurrencyPayment ? (
+                              <>
+                                <p>
+                                  Movimiento: <CurrencyAmount amount={payment.paymentAmount} currencyCode={payment.paymentCurrency} />
+                                </p>
+                                {hasPaymentRate ? (
+                                  <p>
+                                    Tasa registrada: <span className="text-noria-text">{formatRate(payment.implicitRate)} {payment.paymentCurrency} por 1 {debtCurrency}</span>
+                                  </p>
+                                ) : (
+                                  <p>Tasa registrada no disponible</p>
+                                )}
+                              </>
+                            ) : hasPaymentRate && !payment.paymentCurrency ? (
+                              <p>Conversión registrada · dirección no disponible</p>
+                            ) : (
+                              <p>Sin conversión · pago en {debtCurrency}</p>
+                            )}
+                          </div>
+                          {(payment.compensationGroupId || payment.transactionId != null) && !payment.isLegacy && (
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                const message = payment.compensationGroupId
+                                  ? '¿Revertir el cruce en ambas deudas?'
+                                  : (payment.incomeRemainderAction ? '¿Desvincular el cobro y revertir el destino del excedente?' : '¿Desvincular este pago de la deuda?');
+                                if (!confirm(message)) return;
+                                try {
+                                  if (payment.compensationGroupId) await unlinkDebtCompensation(db, payment.compensationGroupId);
+                                  else await unlinkTransactionApplication(db, payment.transactionId, { applicationId: payment.id });
+                                }
+                                catch (unlinkError) { alert(unlinkError.message || 'No se pudo desvincular.'); }
+                              }}
+                              className="mt-1 flex items-center gap-1 font-mono text-[8px] uppercase text-[#9F2F2D]"
+                            >
+                              <Unlink size={10} /> {payment.compensationGroupId ? 'Revertir cruce' : 'Desvincular'}
+                            </button>
+                          )}
+                        </div>
                       </div>
                     );
                   })}
-                </div>
               </div>
             )}
+          </div>
 
-            {/* Payment history */}
-            <div className="space-y-1.5">
-              <p className="font-mono text-[10px] font-[700] text-noria-text/60 uppercase tracking-[0.14em]">
-                Historial de pagos ({debt.payments.length})
-              </p>
-              {debt.payments.length === 0 ? (
-                <p className="text-[11px] text-noria-muted italic pl-3">Sin pagos registrados</p>
-              ) : (
-                <div className="space-y-0">
-                  {[...debt.payments]
-                    .sort((a, b) => new Date(b.date) - new Date(a.date))
-                    .map((payment, idx) => {
-                      const prefix = idx === debt.payments.length - 1 ? 'L─ ' : '├─ ';
-                      const debtCurrency = payment.currency || debt.currency;
-                      const isMultiCurrencyPayment = payment.paymentCurrency
-                        && payment.paymentCurrency !== debtCurrency;
-                      const hasPaymentRate = Number.isFinite(Number(payment.implicitRate))
-                        && Number(payment.implicitRate) > 0;
-                      return (
-                        <div key={payment.id} className="flex items-start gap-2 py-2 font-mono text-[11px]">
-                          <span className="text-noria-muted">{prefix}</span>
-                          <div className="min-w-0 flex-1">
-                            <div className="flex items-start justify-between gap-3">
-                              <div className="min-w-0">
-                                <p className="text-noria-muted text-[10px]">{formatDate(payment.date)}</p>
-                                <p className="truncate text-noria-text">{payment.note || (debt.type === 'COBRAR' ? 'Cobro' : 'Pago')}</p>
-                              </div>
-                              <span className="text-noria-text font-[600] tabular-nums shrink-0">
-                                <CurrencyAmount amount={payment.amountPaid} currencyCode={debtCurrency} />
-                              </span>
-                            </div>
-                            <div className="mt-1 text-[9px] leading-relaxed text-noria-muted">
-                              {isMultiCurrencyPayment ? (
-                                <>
-                                  <p>
-                                    Movimiento: <CurrencyAmount amount={payment.paymentAmount} currencyCode={payment.paymentCurrency} />
-                                  </p>
-                                  {hasPaymentRate ? (
-                                    <p>
-                                      Tasa registrada: <span className="text-noria-text">{formatRate(payment.implicitRate)} {payment.paymentCurrency} por 1 {debtCurrency}</span>
-                                    </p>
-                                  ) : (
-                                    <p>Tasa registrada no disponible</p>
-                                  )}
-                                </>
-                              ) : hasPaymentRate && !payment.paymentCurrency ? (
-                                <p>Conversión registrada · dirección no disponible</p>
-                              ) : (
-                                <p>Sin conversión · pago en {debtCurrency}</p>
-                              )}
-                            </div>
-                            {(payment.compensationGroupId || payment.transactionId != null) && !payment.isLegacy && (
-                              <button
-                                type="button"
-                                onClick={async () => {
-                                  const message = payment.compensationGroupId
-                                    ? '¿Revertir la compensación en ambas deudas?'
-                                    : (payment.incomeRemainderAction ? '¿Desvincular el cobro y revertir el destino del excedente?' : '¿Desvincular este pago de la deuda?');
-                                  if (!confirm(message)) return;
-                                  try {
-                                    if (payment.compensationGroupId) await unlinkDebtCompensation(db, payment.compensationGroupId);
-                                    else await unlinkTransactionApplication(db, payment.transactionId, { applicationId: payment.id });
-                                  }
-                                  catch (unlinkError) { alert(unlinkError.message || 'No se pudo desvincular.'); }
-                                }}
-                                className="mt-1 flex items-center gap-1 font-mono text-[8px] uppercase text-[#9F2F2D]"
-                              >
-                                <Unlink size={10} /> {payment.compensationGroupId ? 'Revertir compensación' : 'Desvincular'}
-                              </button>
-                            )}
-                          </div>
-                        </div>
-                      );
-                    })}
-                </div>
-              )}
-            </div>
+          {/* Actions (1 primary CTA + clean icon actions, no grid borders) */}
+          {!['SETTLED', 'WRITTEN_OFF'].includes(debt.status) && (
+            <div className="space-y-3 pt-3 border-t border-[rgba(26,26,26,0.16)]">
+              <button
+                type="button"
+                onClick={() => setPayingDebt({ debt, defaultSettle: false })}
+                className="w-full py-2.5 px-3 font-mono text-[10px] font-[700] uppercase tracking-[0.1em] bg-[#1A1A1A] text-[#F5F2ED] hover:bg-[#333333] transition-colors focus:outline-none text-center"
+              >
+                + {debt.type === 'COBRAR' ? 'Registrar Cobro' : 'Registrar Pago'}
+              </button>
 
-            {/* Actions */}
-            {!['SETTLED', 'WRITTEN_OFF'].includes(debt.status) && (
-              <div className="space-y-2 pt-2 border-t border-[rgba(26,26,26,0.16)]">
+              {groupCross && <button type="button" className={outline}
+                onClick={() => setCompensatingData(groupCross)}>⇄ Cruzar grupo</button>}
+              <div className="flex flex-wrap items-center justify-around gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => setPayingDebt({ debt, defaultSettle: true })}
+                  className="flex flex-col items-center gap-1 py-1 px-2 font-mono text-[9px] font-[600] uppercase tracking-[0.08em] text-noria-text hover:opacity-70 focus:outline-none"
+                  title="Saldar deuda"
+                >
+                  <Check size={15} strokeWidth={1.8} />
+                  <span>Saldar</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setLinkingDebt(debt)}
+                  className="flex flex-col items-center gap-1 py-1 px-2 font-mono text-[9px] font-[600] uppercase tracking-[0.08em] text-noria-text hover:opacity-70 focus:outline-none"
+                  title={debt.type === 'COBRAR' && !debt.isRecurring && debt.debtAnchors.length === 0 ? 'Vincular transacción' : (debt.type === 'COBRAR' ? 'Vincular ingreso' : 'Vincular gasto')}
+                >
+                  <Link2 size={15} strokeWidth={1.8} />
+                  <span>{debt.type === 'COBRAR' ? 'Vincular' : 'Vincular gasto'}</span>
+                </button>
                 {hasOpposing && (
                   <button
                     type="button"
@@ -778,305 +931,194 @@ export default function DebtsScreen() {
                         initialPayableId: debt.type === 'PAGAR' ? debt.id : partyPagar[0]?.id,
                       });
                     }}
-                    className="w-full py-2 text-[10px] font-[700] uppercase tracking-[0.1em] border border-[#647C78] bg-[#647C78]/10 hover:bg-[#647C78]/20 transition-colors focus:outline-none text-[#647C78] flex items-center justify-center gap-1.5"
+                    className="flex flex-col items-center gap-1 py-1 px-2 font-mono text-[9px] font-[600] uppercase tracking-[0.08em] text-noria-text hover:opacity-70 focus:outline-none"
+                    title={`Cruzar con deuda de ${debt.thirdParty?.name || 'tercero'}`}
                   >
-                    <ArrowLeftRight size={12} strokeWidth={2} />
-                    <span>Compensar con deuda de {debt.thirdParty?.name || 'tercero'}</span>
+                    <ArrowLeftRight size={15} strokeWidth={1.8} />
+                    <span>Cruzar</span>
                   </button>
                 )}
-
-                <div className="grid grid-cols-2 gap-2">
-                  <button
-                    type="button"
-                    onClick={() => setPayingDebt({ debt, defaultSettle: false })}
-                    className="py-2 text-[10px] font-[700] uppercase tracking-[0.1em] border border-[#1A1A1A] hover:bg-noria-text/5 transition-colors focus:outline-none text-noria-text text-center truncate"
-                  >
-                    + {debt.type === 'COBRAR' ? 'Registrar Cobro' : 'Registrar Pago'}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setPayingDebt({ debt, defaultSettle: true })}
-                    className="py-2 text-[10px] font-[700] uppercase tracking-[0.1em] border border-[#647C78] hover:bg-[#647C78]/5 transition-colors focus:outline-none text-center truncate"
-                    style={{ color: '#647C78' }}
-                  >
-                    Saldar Deuda
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setLinkingDebt(debt)}
-                    className="py-2 text-[10px] font-[700] uppercase tracking-[0.1em] border border-[#1A1A1A]/40 hover:bg-noria-text/5 transition-colors focus:outline-none text-noria-text text-center truncate"
-                  >
-                    {debt.type === 'COBRAR' ? 'Vincular ingreso existente' : 'Vincular existente'}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => handleWriteOffDebt(debt)}
-                    className="py-2 text-[10px] font-[700] uppercase tracking-[0.1em] border transition-colors focus:outline-none text-center truncate flex items-center justify-center gap-1"
-                    style={{
-                      borderColor: debt.type === 'COBRAR' ? '#9F2F2D' : '#647C78',
-                      color: debt.type === 'COBRAR' ? '#9F2F2D' : '#647C78',
-                    }}
-                  >
-                    <Ban size={11} strokeWidth={1.8} />
-                    <span>{debt.type === 'COBRAR' ? 'Dar por incobrable' : 'Marcar condonada'}</span>
-                  </button>
-                </div>
-              </div>
-            )}
-            {debt.status === 'WRITTEN_OFF' && (
-              <div className="flex space-x-3 pt-2 border-t border-[rgba(26,26,26,0.16)]">
                 <button
                   type="button"
-                  onClick={() => handleReopenDebt(debt)}
-                  className="flex-1 py-2 text-[10px] font-[700] uppercase tracking-[0.1em] border border-[#1A1A1A] hover:bg-noria-text/5 transition-colors focus:outline-none text-noria-text flex items-center justify-center gap-1.5"
+                  onClick={() => handleWriteOffDebt(debt)}
+                  className="flex flex-col items-center gap-1 py-1 px-2 font-mono text-[9px] font-[600] uppercase tracking-[0.08em] text-[#9F2F2D] hover:opacity-70 focus:outline-none"
+                  title={debt.type === 'COBRAR' ? 'Dar por incobrable' : 'Marcar condonada'}
                 >
-                  <RotateCcw size={12} strokeWidth={1.5} />
-                  <span>Reabrir Deuda</span>
+                  <Ban size={15} strokeWidth={1.8} />
+                  <span>{debt.type === 'COBRAR' ? 'Incobrable' : 'Condonar'}</span>
                 </button>
               </div>
-            )}
-          </div>
-        )}
-      </div>
-    );
-  };
-
-  const renderPartyGroupRow = (group) => {
-    const isExpanded = expandedPartyGroups.has(group.key);
-    return (
-      <div key={group.key} className="border border-[#1A1A1A] bg-transparent" id={`debt-group-${group.key}`}>
-        <div className="flex items-start gap-3 p-4">
-          <button
-            type="button"
-            onClick={() => togglePartyGroup(group.key)}
-            className="flex-1 min-w-0 text-left focus:outline-none"
-          >
-            <div className="flex items-center gap-2 min-w-0 flex-wrap">
-              <p className="text-[14px] font-[600] text-noria-text truncate">{group.thirdPartyName}</p>
-              <span
-                className="border px-1.5 py-0.5 font-mono text-[8px] font-[700] uppercase tracking-[0.1em]"
-                style={{ borderColor: '#647C78', color: '#647C78' }}
+            </div>
+          )}
+          {debt.status === 'WRITTEN_OFF' && (
+            <div className="flex space-x-3 pt-2 border-t border-[rgba(26,26,26,0.16)]">
+              <button
+                type="button"
+                onClick={() => handleReopenDebt(debt)}
+                className="flex-1 py-2 text-[10px] font-[700] uppercase tracking-[0.1em] border border-[#1A1A1A] hover:bg-noria-text/5 transition-colors focus:outline-none text-noria-text flex items-center justify-center gap-1.5"
               >
-                {group.count} DEUDAS
+                <RotateCcw size={12} strokeWidth={1.5} />
+                <span>Reabrir Deuda</span>
+              </button>
+            </div>
+          )}
+        </div>
+      </FormSheet>
+    );
+  };
+
+  const outline = 'inline-flex items-center gap-1 px-2 py-1.5 text-[10px] font-mono font-bold uppercase border border-[#1A1A1A] bg-transparent text-[#1A1A1A] hover:bg-[#1A1A1A]/5';
+  const compactRow = d => renderDebtRow(d, { nested: true, compact: true });
+
+  const renderPartyConsolidatedCard = (card) => {
+    const isExpanded = toggledCards.has(card.key);
+
+    return (
+      <div key={card.key} className="border border-[#1A1A1A] bg-transparent" id={`party-balance-${card.key}`}>
+        <div className="p-4 space-y-2">
+          <div className="flex items-center justify-between gap-2">
+            <button
+              type="button"
+              onClick={() => toggleCard(card.key)}
+              className="flex-1 min-w-0 flex items-center gap-2 text-left focus:outline-none flex-wrap"
+            >
+              <p className="text-[14px] font-[600] text-noria-text truncate">{card.thirdPartyName}</p>
+              <span className="font-mono text-[9px] uppercase tracking-[0.08em] text-noria-muted">
+                {card.totalCount} deuda{card.totalCount !== 1 ? 's' : ''}
               </span>
-              {group.hasOverdue && (
-                <span
-                  className="border px-1.5 py-0.5 font-mono text-[8px] font-[700] uppercase tracking-[0.1em]"
-                  style={{ borderColor: '#9F2F2D', color: '#9F2F2D' }}
+            </button>
+            <div className="flex items-center gap-1.5 shrink-0">
+              {card.canCompensate && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setCompensatingData({
+                      thirdParty: card.thirdParty,
+                      receivableDebts: card.allCobrarDebts,
+                      payableDebts: card.allPagarDebts,
+                      initialCurrency: card.compensatableCurrencies[0],
+                    });
+                  }}
+                  className={outline}
                 >
-                  VENCIDA
-                </span>
+                  <ArrowLeftRight size={11} strokeWidth={2} />
+                  <span>Cruzar saldos</span>
+                </button>
               )}
+              <button
+                type="button"
+                onClick={() => toggleCard(card.key)}
+                className="w-7 h-7 flex items-center justify-center text-noria-muted hover:text-noria-text focus:outline-none"
+                aria-label={isExpanded ? `Colapsar deudas de ${card.thirdPartyName}` : `Expandir deudas de ${card.thirdPartyName}`}
+                aria-expanded={isExpanded}
+              >
+                {isExpanded ? <ChevronUp size={14} strokeWidth={1.8} /> : <ChevronDown size={14} strokeWidth={1.8} />}
+              </button>
             </div>
-            <div className="mt-1 font-mono text-[10px] uppercase tracking-[0.1em] text-noria-muted flex flex-wrap gap-x-3 gap-y-0.5">
-              <span>{group.currency}</span>
-              {group.earliestCreatedAt && <span>Desde: {formatDate(group.earliestCreatedAt)}</span>}
-              {group.nextDueDate && <span>Próx. vence: {formatDate(group.nextDueDate)}</span>}
-            </div>
-            {group.paidAmount > 0 && (
-              <p className="mt-1 font-mono text-[9px] uppercase tracking-[0.08em] text-noria-muted">
-                {group.type === 'COBRAR' ? 'Cobrado' : 'Pagado'}: <CurrencyAmount amount={group.paidAmount} currencyCode={group.currency} /> / <CurrencyAmount amount={group.totalAmount} currencyCode={group.currency} />
-              </p>
-            )}
-          </button>
-
-          <div className="flex items-center gap-2 shrink-0">
-            <CurrencyAmount amount={group.remaining} currencyCode={group.currency} className="text-[15px] font-[700] text-noria-text tabular-nums" />
-            <button
-              type="button"
-              onClick={() => togglePartyGroup(group.key)}
-              className="w-7 h-7 flex items-center justify-center text-noria-muted hover:text-noria-text focus:outline-none"
-              aria-label={isExpanded ? `Colapsar deudas de ${group.thirdPartyName}` : `Expandir deudas de ${group.thirdPartyName}`}
-              aria-expanded={isExpanded}
-            >
-              {isExpanded ? <ChevronUp size={14} strokeWidth={1.8} /> : <ChevronDown size={14} strokeWidth={1.8} />}
-            </button>
           </div>
+
+          <button
+            type="button"
+            onClick={() => toggleCard(card.key)}
+            className="w-full text-left flex flex-wrap items-center gap-x-2 gap-y-1 font-mono text-[12px] font-[700] focus:outline-none"
+          >
+            {card.currencies.map((entry, idx) => {
+              const netColor = entry.net > 0 ? '#4F8F58' : entry.net < 0 ? '#9F2F2D' : '#647C78';
+              const arrow = entry.net > 0 ? '↗ ' : entry.net < 0 ? '↙ ' : '';
+              return (
+                <React.Fragment key={entry.currency}>
+                  {idx > 0 && <span className="text-noria-muted">·</span>}
+                  <span style={{ color: netColor }}>
+                    {arrow}
+                    <CurrencyAmount amount={Math.abs(entry.net)} currencyCode={entry.currency} />
+                  </span>
+                </React.Fragment>
+              );
+            })}
+          </button>
         </div>
 
         {isExpanded && (
-          <div className="border-t border-[rgba(26,26,26,0.16)] divide-y divide-[rgba(26,26,26,0.12)] animate-fade-in">
-            {group.debts.map(debt => renderDebtRow(debt, { nested: true }))}
+          <div className="border-t border-[rgba(26,26,26,0.16)] divide-y divide-[rgba(26,26,26,0.16)]">
+            {[card.allCobrarDebts, card.allPagarDebts].map(rows => {
+              if (!rows.length) return null;
+              const incoming = rows[0].type === 'COBRAR';
+              return <div key={rows[0].type} className="py-3">
+                <div className={incoming ? 'border-l-2 border-[#4F8F58]' : 'border-l-2 border-[#9F2F2D]'}>
+                  <h5 className="px-4 font-semibold text-xs">{incoming ? '↗ Por cobrar' : '↙ Por pagar'}</h5>
+                  <div className="divide-y divide-[#1A1A1A]/10">{rows.map(compactRow)}</div>
+                </div>
+              </div>;
+            })}
           </div>
         )}
       </div>
     );
   };
 
-  const renderSplitRow = (split) => {
-    const isExpanded = expandedSplitGroupId === split.id;
-    const pct = split.totalAmount > 0 ? Math.min(100, (split.paidAmount / split.totalAmount) * 100) : 0;
-    const filledBlocks = Math.round(pct / 10);
-    const dateFormatted = formatDate(split.createdAt);
+  const groupCompensation = (group, preferredCurrency) => {
+    const { thirdPartyId } = group.debts[0];
+    const party = partyCards.find(card => card.thirdPartyId === thirdPartyId);
+    const currencies = group.currencies.map(c => c.currency).filter(code => party?.compensatableCurrencies.includes(code));
+    if (!currencies.length) return null;
+    const eligible = d => currencies.includes(d.currency) &&
+      (group.debts.includes(d) || group.debts.some(member => member.currency === d.currency && member.type !== d.type));
+    return {
+      thirdParty: party.thirdParty, groupIds: group.debts.map(d => d.id),
+      initialCurrency: currencies.includes(preferredCurrency) ? preferredCurrency : currencies[0],
+      receivableDebts: party.allCobrarDebts.filter(eligible),
+      payableDebts: party.allPagarDebts.filter(eligible),
+    };
+  };
 
-    return (
-      <div key={split.id} className="relative border border-[#1A1A1A] bg-transparent" id={`split-${split.id}`}>
-        {/* Compact row */}
-        <div className="flex items-start gap-3 p-4">
-          <button
-            type="button"
-            onClick={() => setExpandedSplitGroupId(isExpanded ? null : split.id)}
-            className="flex-1 min-w-0 text-left focus:outline-none"
-          >
-            <div className="flex items-center gap-2 min-w-0">
-              <p className="text-[14px] font-[600] text-noria-text truncate">{split.description}</p>
-              <span className="border border-[#647C78] px-1.5 py-0.5 font-mono text-[8px] font-[700] uppercase tracking-[0.1em]" style={{ color: '#647C78' }}>
-                SPLIT ACTIVO
+  const renderTopicGroupCard = group => {
+    const { thirdPartyId, thirdParty } = group.debts[0];
+    const compensation = groupCompensation(group);
+    const isExpanded = !toggledCards.has(group.key);
+    const Chevron = isExpanded ? ChevronUp : ChevronDown;
+    return <article key={group.key} className="border border-[#1A1A1A]">
+      <div className="p-4 space-y-2">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h5 className="min-w-0 flex-1">
+            <button type="button" aria-expanded={isExpanded} onClick={() => toggleCard(group.key)}
+              className="flex w-full items-center gap-2 py-1 text-left text-sm font-semibold hover:text-[#647C78] focus-visible:outline">
+              <Chevron size={14} strokeWidth={2} aria-hidden="true" className="shrink-0" />
+              <span className="min-w-0 break-words">
+                {group.label} ({group.count})
+                {thirdParty && !group.label.toLowerCase().includes(thirdParty.name.toLowerCase()) &&
+                  <span className="block text-xs text-noria-muted">{thirdParty.name}</span>}
               </span>
-            </div>
-            <div className="mt-1 font-mono text-[10px] uppercase tracking-[0.1em] text-noria-muted flex flex-wrap gap-x-3 gap-y-0.5">
-              <span>{dateFormatted}</span>
-              <span>{split.participants.length} participantes</span>
-            </div>
-          </button>
-
-          <div className="flex flex-col items-end gap-1 shrink-0">
-            <CurrencyAmount amount={split.remaining} currencyCode={split.currency} className="text-[15px] font-[700] text-noria-text tabular-nums" />
-            <span
-              className="border px-1.5 py-0.5 font-mono text-[8px] font-[700] uppercase tracking-[0.1em]"
-              style={{
-                borderColor: split.remaining <= 0 ? '#4F8F58' : '#C58A14',
-                color: split.remaining <= 0 ? '#4F8F58' : '#C58A14'
-              }}
-            >
-              {split.remaining <= 0 ? 'COBRADO' : 'PENDIENTE'}
-            </span>
-          </div>
-
-          <div className="flex flex-col items-center gap-1 shrink-0">
-            <button
-              type="button"
-              onClick={() => setExpandedSplitGroupId(isExpanded ? null : split.id)}
-              className="w-7 h-7 flex items-center justify-center text-noria-muted hover:text-noria-text focus:outline-none"
-            >
-              {isExpanded ? <ChevronUp size={14} strokeWidth={1.8} /> : <ChevronDown size={14} strokeWidth={1.8} />}
             </button>
-          </div>
+          </h5>
+          {compensation && <button type="button" className={outline} onClick={() => setCompensatingData(compensation)}>⇄ Cruzar grupo</button>}
         </div>
-
-        {/* Expanded detail */}
-        {isExpanded && (
-          <div className="border-t border-[rgba(26,26,26,0.16)] px-4 pb-4 pt-3 space-y-4 animate-fade-in">
-            {/* Progress bar */}
-            <div className="space-y-2">
-              <div className="flex items-center justify-between gap-3">
-                <p className="font-mono text-[10px] font-[700] text-noria-text/60 uppercase tracking-[0.14em]">Progreso de cobro</p>
-                <span className="font-mono text-[11px] font-[700] text-noria-text">{pct.toFixed(0)}%</span>
-              </div>
-              <div className="flex gap-1">
-                {Array.from({ length: 10 }).map((_, idx) => (
-                  <span
-                    key={idx}
-                    className="h-4 flex-1 border border-[#1A1A1A]"
-                    style={{ background: idx < filledBlocks ? '#1A1A1A' : 'transparent' }}
-                  />
-                ))}
-              </div>
-              <div className="font-mono text-[11px] text-noria-muted flex items-center justify-between gap-2">
-                <span>Cobrado: <CurrencyAmount amount={split.paidAmount} currencyCode={split.currency} /></span>
-                <span>Tu parte (Gasto): <CurrencyAmount amount={split.yourPart} currencyCode={split.currency} /></span>
-                <span>Por cobrar: <CurrencyAmount amount={split.remaining} currencyCode={split.currency} /></span>
-              </div>
-            </div>
-
-            {/* Participants breakdown */}
-            <div className="space-y-1.5">
-              <p className="font-mono text-[10px] font-[700] text-noria-text/60 uppercase tracking-[0.14em]">
-                Estado por participante
-              </p>
-              <div className="space-y-1">
-                {split.participants.map((debtItem, idx) => {
-                  const prefix = idx === split.participants.length - 1 ? 'L─ ' : '├─ ';
-                  const isWrittenOff = debtItem.status === 'WRITTEN_OFF';
-                  const isPaid = debtItem.status === 'SETTLED' || debtItem.remaining <= 0;
-                  const isClosed = isPaid || isWrittenOff;
-                  return (
-                    <div key={debtItem.id} className="flex items-center justify-between gap-2 py-1 font-mono text-[11px]">
-                      <span className="text-noria-muted">{prefix}</span>
-                      <span className={`flex-1 min-w-0 truncate ${isClosed ? 'line-through text-noria-muted' : 'text-noria-text'}`}>
-                        {debtItem.thirdParty ? debtItem.thirdParty.name : 'Participante'}
-                      </span>
-                      <span className="text-noria-muted text-[10px]">
-                        Cobrado: <CurrencyAmount amount={debtItem.paidAmount} currencyCode={split.currency} />
-                      </span>
-                      <span className="text-noria-text font-[600] tabular-nums">
-                        Restante: <CurrencyAmount amount={debtItem.remaining} currencyCode={split.currency} />
-                      </span>
-                      <span
-                        className="border px-1 py-0 text-[7px] font-[700] uppercase tracking-[0.08em]"
-                        style={{
-                          borderColor: isWrittenOff ? '#9F2F2D' : (isPaid ? '#4F8F58' : '#C58A14'),
-                          color: isWrittenOff ? '#9F2F2D' : (isPaid ? '#4F8F58' : '#C58A14'),
-                        }}
-                      >
-                        {isWrittenOff ? 'INCOBRABLE' : (isPaid ? 'OK' : 'PENDIENTE')}
-                      </span>
-                    </div>
-                  );
-                })}
-              </div>
-            </div>
-          </div>
-        )}
+        <div className="flex flex-wrap gap-2 text-xs font-mono font-bold">
+          {group.currencies.map(({ currency, cobrar, pagar, net }, i) =>
+            <span key={currency}>
+              {i > 0 && ' · '}
+              {cobrar > 0 && <span className="text-[#4F8F58]">↗ <CurrencyAmount amount={cobrar} currencyCode={currency} /></span>}
+              {pagar > 0 && <span className="text-[#9F2F2D]"> ↙ <CurrencyAmount amount={pagar} currencyCode={currency} /></span>}
+              {cobrar > 0 && pagar > 0 && <> · Neto <CurrencyAmount amount={net} currencyCode={currency} /></>}
+            </span>)}
+        </div>
+        {isExpanded && group.currencies.flatMap(c => ['COBRAR', 'PAGAR'].map(type => {
+          const ids = group.debts.filter(d => d.currency === c.currency && d.type === type).map(d => d.id);
+          if (!ids.length || !thirdPartyId) return null;
+          const target = { key: group.key, id: ids[0], ids, thirdPartyId, type, currency: c.currency,
+            totalAmount: type === 'COBRAR' ? c.cobrar : c.pagar, description: group.label };
+          const label = type === 'COBRAR' ? 'Cobrar' : 'Pagar';
+          return <div key={type + c.currency} className="flex flex-wrap items-center gap-2">
+            <button type="button" className={outline} onClick={() => setPayingDebt({ debt: { ...target, groupTarget: target } })}>
+              {label} {c.currency}
+            </button>
+            <button type="button" className={outline} onClick={() => setLinkingDebt({ id: target.id, groupTarget: target })}>
+              <Link2 size={12} /> Vincular {type === 'COBRAR' ? 'ingreso' : 'gasto'} {c.currency}
+            </button>
+          </div>;
+        }))}
       </div>
-    );
-  };
-
-  const renderCompensationCard = (group) => {
-    return (
-      <div key={group.thirdParty.id} className="relative border border-[#1A1A1A] bg-transparent p-4 space-y-3">
-        <div className="flex items-center justify-between gap-2">
-          <div className="flex items-center gap-2 min-w-0">
-            <p className="text-[14px] font-[600] text-noria-text truncate">{group.thirdParty.name}</p>
-            <span
-              className="border px-1.5 py-0.5 font-mono text-[8px] font-[700] uppercase tracking-[0.1em]"
-              style={{ borderColor: '#647C78', color: '#647C78' }}
-            >
-              CRUCE DISPONIBLE
-            </span>
-          </div>
-          <button
-            type="button"
-            onClick={() => {
-              setCompensatingData({
-                thirdParty: group.thirdParty,
-                receivableDebts: group.cobrar,
-                payableDebts: group.pagar,
-              });
-            }}
-            className="flex items-center gap-1.5 px-2.5 py-1 text-[10px] font-[700] uppercase tracking-[0.1em] border border-[#1A1A1A] bg-noria-text text-[#F5F2ED] hover:bg-noria-text/90 transition-colors focus:outline-none shrink-0"
-          >
-            <ArrowLeftRight size={12} strokeWidth={2} />
-            <span>Compensar saldos</span>
-          </button>
-        </div>
-
-        <div className="grid grid-cols-2 gap-3 pt-1 font-mono text-[11px] border-t border-[rgba(26,26,26,0.12)]">
-          <div>
-            <p className="text-[9px] uppercase tracking-[0.08em] text-noria-muted">Por cobrar ({group.cobrar.length})</p>
-            <div className="mt-0.5 space-y-0.5">
-              {group.cobrar.map(d => (
-                <div key={d.id} className="flex items-center justify-between gap-1 text-[10px]">
-                  <span className="truncate text-noria-text/80">{d.description}</span>
-                  <CurrencyAmount amount={d.remaining} currencyCode={d.currency} className="text-noria-text font-[600] shrink-0" style={{ color: '#4F8F58' }} />
-                </div>
-              ))}
-            </div>
-          </div>
-          <div>
-            <p className="text-[9px] uppercase tracking-[0.08em] text-noria-muted">Por pagar ({group.pagar.length})</p>
-            <div className="mt-0.5 space-y-0.5">
-              {group.pagar.map(d => (
-                <div key={d.id} className="flex items-center justify-between gap-1 text-[10px]">
-                  <span className="truncate text-noria-text/80">{d.description}</span>
-                  <CurrencyAmount amount={d.remaining} currencyCode={d.currency} className="text-noria-text font-[600] shrink-0" style={{ color: '#9F2F2D' }} />
-                </div>
-              ))}
-            </div>
-          </div>
-        </div>
-      </div>
-    );
+      {isExpanded && <div className="border-t border-[#1A1A1A]/15 divide-y divide-[#1A1A1A]/15">{group.debts.map(compactRow)}</div>}
+    </article>;
   };
 
   // ── Render: Section Header ──
@@ -1085,13 +1127,14 @@ export default function DebtsScreen() {
       <button
         type="button"
         onClick={onToggle}
-        className="flex items-center space-x-2 text-left focus:outline-none"
+        aria-expanded={onToggle ? isOpen : undefined}
+        className="flex items-center space-x-2 text-left"
       >
         {onToggle && (
           isOpen ? <ChevronUp size={14} strokeWidth={2} /> : <ChevronDown size={14} strokeWidth={2} />
         )}
         <h4 className="text-[17px] font-[600] text-noria-text leading-tight">{title}</h4>
-        {count > 0 && (
+        {(count > 0 || title === 'Individuales' || title === 'Deudas por Grupo') && (
           <span className="font-mono text-[10px] font-[700] text-noria-muted uppercase tracking-[0.1em]">
             ({count})
           </span>
@@ -1125,6 +1168,14 @@ export default function DebtsScreen() {
                 <span className="mx-1.5 opacity-30">|</span>
                 <button
                   type="button"
+                  onClick={() => setViewMode('TOPIC')}
+                  className={`transition-colors focus:outline-none ${viewMode === 'TOPIC' ? 'text-noria-text font-[700] border-b border-[#1A1A1A] pb-0.5' : 'hover:text-noria-text pb-0.5'}`}
+                >
+                  Por grupo
+                </button>
+                <span className="mx-1.5 opacity-30">|</span>
+                <button
+                  type="button"
                   onClick={() => setViewMode('LIST')}
                   className={`transition-colors focus:outline-none ${viewMode === 'LIST' ? 'text-noria-text font-[700] border-b border-[#1A1A1A] pb-0.5' : 'hover:text-noria-text pb-0.5'}`}
                 >
@@ -1142,25 +1193,32 @@ export default function DebtsScreen() {
             <p className="text-[13px] text-noria-muted text-center py-2">Sin deudas activas</p>
           ) : (
             <>
-              {Object.entries(summary.byCurrency).map(([currency, totals]) => (
-                <div key={currency} className="space-y-1">
-                  <p className="font-mono text-[9px] font-[700] uppercase tracking-[0.08em] text-noria-muted">{currency}</p>
-                  <div className="grid grid-cols-3 gap-2">
-                    <div>
-                      <p className="font-mono text-[9px] uppercase tracking-[0.08em] text-noria-muted">Por cobrar</p>
-                      <CurrencyAmount amount={totals.cobrar} currencyCode={currency} className="text-[16px] font-[700] text-noria-text tabular-nums" style={{ color: '#4F8F58' }} />
+              {Object.entries(summary.byCurrency).map(([currency, totals]) => {
+                const net = totals.cobrar - totals.pagar;
+                const netColor = net > 0 ? '#4F8F58' : net < 0 ? '#9F2F2D' : '#647C78';
+                return (
+                  <div key={currency} className="border-t border-[rgba(26,26,26,0.14)] pt-2.5 space-y-1.5 font-mono">
+                    <p className="text-[9px] font-[700] uppercase tracking-[0.12em] text-noria-text">{currency}</p>
+                    <div className="space-y-1">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[9px] uppercase tracking-[0.08em] text-noria-muted">Por cobrar</span>
+                        <CurrencyAmount amount={totals.cobrar} currencyCode={currency} className="text-[14px] font-[700] tabular-nums shrink-0" style={{ color: '#4F8F58' }} />
+                      </div>
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[9px] uppercase tracking-[0.08em] text-noria-muted">Por pagar</span>
+                        <CurrencyAmount amount={totals.pagar} currencyCode={currency} className="text-[14px] font-[700] tabular-nums shrink-0" style={{ color: '#9F2F2D' }} />
+                      </div>
+                      <div className="flex items-center justify-between gap-2 pt-1 border-t border-[rgba(26,26,26,0.12)]">
+                        <span className="text-[9px] font-[700] uppercase tracking-[0.08em] text-noria-text">Neto</span>
+                        <CurrencyAmount amount={Math.abs(net)} currencyCode={currency} className="text-[15px] font-[700] tabular-nums shrink-0" style={{ color: netColor }} />
+                      </div>
                     </div>
-                    <div>
-                      <p className="font-mono text-[9px] uppercase tracking-[0.08em] text-noria-muted">Por pagar</p>
-                      <CurrencyAmount amount={totals.pagar} currencyCode={currency} className="text-[16px] font-[700] text-noria-text tabular-nums" style={{ color: '#9F2F2D' }} />
-                    </div>
-                    <div>
-                      <p className="font-mono text-[9px] uppercase tracking-[0.08em] text-noria-muted">Balance</p>
-                      <CurrencyAmount amount={totals.cobrar - totals.pagar} currencyCode={currency} className="text-[16px] font-[700] text-noria-text tabular-nums" />
-                    </div>
+                    <p className="text-[9px] font-[600] uppercase tracking-[0.08em]" style={{ color: netColor }}>
+                      {net > 0 ? 'A tu favor (Por cobrar)' : net < 0 ? 'Por pagar' : 'Equilibrado'}
+                    </p>
                   </div>
-                </div>
-              ))}
+                );
+              })}
 
               {/* Next due date */}
               {summary.nextDue && summary.nextDueDebt && (
@@ -1175,85 +1233,111 @@ export default function DebtsScreen() {
           )}
         </section>
 
-        {/* ── Compensaciones Disponibles ── */}
-        {compensatableThirdParties.length > 0 && (
-          <section id="debts-compensations">
+        {viewMode === 'GROUPED' ? (
+          <section id="debts-by-person">
             {renderSectionHeader(
-              'Compensaciones Disponibles',
-              compensatableThirdParties.length,
-              showCompensations,
-              () => setShowCompensations(prev => !prev)
+              'Deudas por Persona',
+              partyCards.length,
+              true,
+              null,
+              <button
+                type="button"
+                onClick={() => setShowAddForm(true)}
+                className="font-mono text-[10px] font-[700] uppercase tracking-[0.1em] flex items-center gap-1 focus:outline-none hover:text-noria-text"
+                style={{ color: '#647C78' }}
+              >
+                <Plus size={12} strokeWidth={2} />
+                Nueva Deuda
+              </button>
             )}
-            {showCompensations && (
-              <div className="pt-4 space-y-3 animate-fade-in">
-                {compensatableThirdParties.map(group => renderCompensationCard(group))}
-              </div>
-            )}
-          </section>
-        )}
-
-        {/* ── Por Cobrar ── */}
-        <section id="debts-cobrar">
-          {renderSectionHeader(
-            'Por Cobrar',
-            cobrar.length,
-            true,
-            null,
-            <button
-              type="button"
-              onClick={() => setShowAddForm(true)}
-              className="font-mono text-[10px] font-[700] uppercase tracking-[0.1em] flex items-center gap-1 focus:outline-none hover:text-noria-text"
-              style={{ color: '#647C78' }}
-            >
-              <Plus size={12} strokeWidth={2} />
-              Nueva Deuda
-            </button>
-          )}
-          <div className="pt-4 space-y-3">
-            {cobrarItems.length === 0 ? (
-              <p className="text-[12px] text-noria-muted text-center py-4 border border-[rgba(26,26,26,0.12)]">
-                Sin deudas por cobrar
-              </p>
-            ) : (
-              cobrarItems.map(item => (item.kind === 'GROUP' ? renderPartyGroupRow(item) : renderDebtRow(item.debt)))
-            )}
-          </div>
-        </section>
-
-        {/* ── Por Pagar ── */}
-        <section id="debts-pagar">
-          {renderSectionHeader('Por Pagar', pagar.length, true, null)}
-          <div className="pt-4 space-y-3">
-            {pagarItems.length === 0 ? (
-              <p className="text-[12px] text-noria-muted text-center py-4 border border-[rgba(26,26,26,0.12)]">
-                Sin deudas por pagar
-              </p>
-            ) : (
-              pagarItems.map(item => (item.kind === 'GROUP' ? renderPartyGroupRow(item) : renderDebtRow(item.debt)))
-            )}
-          </div>
-        </section>
-
-        {/* ── Splits Activos ── */}
-        <section id="debts-splits">
-          {renderSectionHeader(
-            'Splits Activos',
-            activeSplits.length,
-            showSplits,
-            () => setShowSplits(prev => !prev)
-          )}
-          {showSplits && (
-            <div className="pt-4 space-y-3 animate-fade-in">
-              {activeSplits.length === 0 ? (
+            <div className="pt-4 space-y-3">
+              {partyCards.length === 0 && unassignedActiveDebts.length === 0 ? (
                 <p className="text-[12px] text-noria-muted text-center py-4 border border-[rgba(26,26,26,0.12)]">
-                  Sin splits activos
+                  Sin deudas activas
                 </p>
               ) : (
-                activeSplits.map(split => renderSplitRow(split))
+                <>
+                  {partyCards.map(card => renderPartyConsolidatedCard(card))}
+                  {unassignedActiveDebts.length > 0 && (
+                    <div className="space-y-2 pt-2">
+                      <p className="font-mono text-[9px] font-[700] uppercase tracking-[0.12em] text-noria-muted">
+                        Sin tercero ({unassignedActiveDebts.length})
+                      </p>
+                      {unassignedActiveDebts.map(debt => renderDebtRow(debt))}
+                    </div>
+                  )}
+                </>
               )}
             </div>
-          )}
-        </section>
+          </section>
+        ) : viewMode === 'TOPIC' ? (
+          <section id="debts-by-topic">
+            {renderSectionHeader(
+              'Deudas por Grupo',
+              topicGroups.length,
+              showGroups,
+              () => setShowGroups(v => !v),
+              <button
+                type="button"
+                onClick={() => setShowAddForm(true)}
+                className="font-mono text-[10px] font-[700] uppercase tracking-[0.1em] flex items-center gap-1 focus:outline-none hover:text-noria-text"
+                style={{ color: '#647C78' }}
+              >
+                <Plus size={12} strokeWidth={2} />
+                Nueva Deuda
+              </button>
+            )}
+            {showGroups && <div className="py-4 space-y-3">
+              {topicGroups.length ? topicGroups.map(renderTopicGroupCard) : <p className="text-xs text-noria-muted">Aún no hay grupos activos</p>}
+            </div>}
+            {renderSectionHeader('Individuales', individuals.length, showIndividuals, () => setShowIndividuals(v => !v))}
+            {showIndividuals && <div className="divide-y divide-[#1A1A1A]/15">{individuals.map(compactRow)}</div>}
+          </section>
+        ) : (
+          <>
+            {/* ── Por Cobrar ── */}
+            <section id="debts-cobrar">
+              {renderSectionHeader(
+                'Por Cobrar',
+                cobrar.length,
+                true,
+                null,
+                <button
+                  type="button"
+                  onClick={() => setShowAddForm(true)}
+                  className="font-mono text-[10px] font-[700] uppercase tracking-[0.1em] flex items-center gap-1 focus:outline-none hover:text-noria-text"
+                  style={{ color: '#647C78' }}
+                >
+                  <Plus size={12} strokeWidth={2} />
+                  Nueva Deuda
+                </button>
+              )}
+              <div className="pt-4 space-y-3">
+                {cobrar.length === 0 ? (
+                  <p className="text-[12px] text-noria-muted text-center py-4 border border-[rgba(26,26,26,0.12)]">
+                    Sin deudas por cobrar
+                  </p>
+                ) : (
+                  cobrar.map(debt => renderDebtRow(debt))
+                )}
+              </div>
+            </section>
+
+            {/* ── Por Pagar ── */}
+            <section id="debts-pagar">
+              {renderSectionHeader('Por Pagar', pagar.length, true, null)}
+              <div className="pt-4 space-y-3">
+                {pagar.length === 0 ? (
+                  <p className="text-[12px] text-noria-muted text-center py-4 border border-[rgba(26,26,26,0.12)]">
+                    Sin deudas por pagar
+                  </p>
+                ) : (
+                  pagar.map(debt => renderDebtRow(debt))
+                )}
+              </div>
+            </section>
+          </>
+        )}
 
         {/* ── Saldadas (Collapsed Accordion) ── */}
         <section id="debts-settled">
@@ -1292,7 +1376,9 @@ export default function DebtsScreen() {
         </section>
       </main>
 
-      {/* ── Forms ── */}
+      {/* ── Forms & Detail Modal ── */}
+      {renderDebtDetailModal()}
+
       <DebtFormSheet
         isOpen={showAddForm || !!editingDebt}
         onClose={() => { setShowAddForm(false); setEditingDebt(null); }}
@@ -1321,6 +1407,7 @@ export default function DebtsScreen() {
         onClose={() => setLinkingDebt(null)}
         presetTargetType="DEBT"
         presetTargetId={linkingDebt?.id}
+        groupTarget={linkingDebt?.groupTarget}
       />
 
       <DebtCompensationSheet
@@ -1332,6 +1419,8 @@ export default function DebtsScreen() {
         payableDebts={compensatingData?.payableDebts}
         initialReceivableId={compensatingData?.initialReceivableId}
         initialPayableId={compensatingData?.initialPayableId}
+        groupIds={compensatingData?.groupIds}
+        initialCurrency={compensatingData?.initialCurrency}
         dbCurrencies={dbCurrencies}
         baseCurrency={baseCurrency}
       />

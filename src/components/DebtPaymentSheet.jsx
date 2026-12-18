@@ -14,6 +14,7 @@ import PaymentMethodSelector from './PaymentMethodSelector.jsx';
 import CurrencyAmount from './CurrencyAmount.jsx';
 import { getCurrencyDecimals } from '../utils/moneyAllocation.js';
 import { convertAmountToBase } from '../utils/currency.js';
+import { debtName } from '../utils/debtGrouping.js';
 import { isOpenReceivable, registerDebtPayment } from '../db/transactionApplications.js';
 
 // Resolve accountId from a "acc-N" or "inst-N" value
@@ -136,7 +137,7 @@ export default function DebtPaymentSheet({
           <SelectInput id="collection-debt" value={collectionDebtId} required onChange={event => setCollectionDebtId(event.target.value)}>
             <option value="" disabled>Selecciona…</option>
             {receivables.filter(item => borrowerKey(item) === collectionPersonId)
-              .map(item => <option key={item.id} value={item.id}>{item.description} · {item.currency}</option>)}
+              .map(item => <option key={item.id} value={item.id}>{debtName(item)} · {item.currency}</option>)}
           </SelectInput>
         </FormField>
       )}
@@ -197,9 +198,9 @@ export default function DebtPaymentSheet({
 
     setSaving(true);
     try {
-      const concept = (pendingAnchorLabel ? ' ' + pendingAnchorLabel : '') + ': ' + debt.description;
+      const concept = (pendingAnchorLabel ? ' ' + pendingAnchorLabel : '') + ': ' + debtName(debt);
       await registerDebtPayment(db, {
-        debtId: debt.id, accountId: selectedAccount.id, instrumentId,
+        debtId: debt.id, groupTarget: debt.groupTarget, accountId: selectedAccount.id, instrumentId,
         debtAmount: parsedAmount, accountAmount: actualAmount, lotExchangeRate, date, note,
         anchorId: pendingAnchor?.id ?? null,
         description: (isCobrar ? 'Cobro' : 'Pago') + concept + (note.trim() ? ' — ' + note.trim() : ''),
@@ -227,7 +228,7 @@ export default function DebtPaymentSheet({
           <p className="font-mono text-[9px] font-[700] uppercase tracking-[0.14em] text-noria-text/60">
             {isCobrar ? 'Deuda por cobrar' : 'Deuda por pagar'}
           </p>
-          <p className="text-[14px] font-[600] text-noria-text">{debt.description}</p>
+          <p className="text-[14px] font-[600] text-noria-text">{debtName(debt)}</p>
           <div className="font-mono text-[11px] text-noria-muted flex gap-3">
             <span>Total: <CurrencyAmount amount={debt.totalAmount || debt.amount || 0} currencyCode={debt.currency} /></span>
             <span>Restante: <CurrencyAmount amount={remaining} currencyCode={debt.currency} /></span>

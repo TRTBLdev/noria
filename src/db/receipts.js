@@ -426,7 +426,7 @@ async function writeTransactionGroupInTransaction(database, input, { reuseReceip
   const receivableGroups = new Map();
   for (let index = 0; index < executionEntries.length; index += 1) {
     const entry = executionEntries[index];
-    if (entry.destinationType !== 'CREATE_RECEIVABLE') continue;
+    if (entry.destinationType !== 'CREATE_RECEIVABLE' && !(entry.remainderReceivable > 0)) continue;
     const ownerId = Number(entry.ownerId);
     if (!ownerId) throw new Error('Selecciona la persona que asumirá la deuda.');
     const owner = await database.third_parties.get(ownerId);
@@ -437,9 +437,14 @@ async function writeTransactionGroupInTransaction(database, input, { reuseReceip
 
   const generatedDebtIds = new Map();
   for (const [thirdPartyId, indexes] of receivableGroups.entries()) {
-    const totalAmount = indexes.reduce((sum, index) => sum + executionEntries[index].amount, 0);
+    const totalAmount = roundMoney(indexes.reduce((sum, index) => {
+      const entry = executionEntries[index];
+      return sum + (entry.remainderReceivable || entry.amount);
+    }, 0), paymentDecimals);
+    const first = executionEntries[indexes[0]];
     const debtId = await database.debts.add({
-      description: `${input.description?.trim() || 'Gasto compartido'} (por cobrar)`,
+      description: (indexes.length === 1 && first.remainderReceivableDescription)
+        || input.description?.trim() || (first.remainderReceivable ? 'Compensación' : 'Gasto compartido'),
       thirdPartyId,
       type: 'COBRAR',
       amount: totalAmount,
@@ -544,21 +549,7 @@ async function writeTransactionGroupInTransaction(database, input, { reuseReceip
         });
       }
       if (entry.remainderReceivable > 0) {
-        const remDebtId = await database.debts.add({
-          description: entry.remainderReceivableDescription || `${input.description?.trim() || 'Compensación'} (por cobrar)`,
-          thirdPartyId: entry.ownerId,
-          type: 'COBRAR',
-          amount: entry.remainderReceivable,
-          totalAmount: entry.remainderReceivable,
-          paidAmount: 0,
-          currency: paymentCurrency,
-          status: 'ACTIVE',
-          dueDate: null,
-          receiptId,
-          splitGroupId: receiptId,
-          generatedFromReceipt: true,
-          createdAt: date,
-        });
+        const remDebtId = generatedDebtIds.get(Number(entry.ownerId));
         transaction = await database.transactions.get(txId);
         await addApplicationInTransaction(database, {
           transaction,

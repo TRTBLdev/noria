@@ -1,6 +1,18 @@
 import React from 'react';
 import { X } from 'lucide-react';
 
+export function NoriaCheckbox({ checked, onChange, ...props }) {
+  return (
+    <span className="relative inline-flex h-5 w-5 shrink-0">
+      <input {...props} type="checkbox" checked={checked} onChange={onChange}
+        className="peer absolute inset-0 h-full w-full cursor-pointer opacity-0" />
+      <span aria-hidden="true" className="pointer-events-none flex h-full w-full items-center justify-center border border-[#1A1A1A]/35 bg-transparent font-mono text-[12px] font-bold text-[#647C78] peer-checked:border-[#647C78] peer-focus-visible:outline peer-focus-visible:outline-2 peer-focus-visible:outline-offset-2 peer-focus-visible:outline-[#1A1A1A]">
+        {checked ? 'X' : ''}
+      </span>
+    </span>
+  );
+}
+
 export function FormSheet({ title, onClose, children, footer, className = '', showHandle = false, maxHeight = '88vh' }) {
   return (
     <>

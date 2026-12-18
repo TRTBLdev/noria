@@ -7,6 +7,8 @@ import PaymentMethodSelector from './PaymentMethodSelector.jsx';
 import { consumeCurrencyLots, createCurrencyLot, stringifyLotConsumption } from '../db/currencyLots.js';
 import { formatAmountWithSymbol } from '../utils/format.js';
 import { convertAmountToBase } from '../utils/currency.js';
+import DebtGroupField from './DebtGroupField.jsx';
+import { assignGroupMembers } from '../utils/debtGrouping.js';
 import {
   addApplicationInTransaction,
   APPLICATION_KINDS,
@@ -34,6 +36,7 @@ export default function DebtFormSheet({
   dbCurrencies = [],
 }) {
   const thirdParties = useLiveQuery(() => db.third_parties.orderBy('name').toArray()) || [];
+  const allDebts = useLiveQuery(() => db.debts.toArray()) || [];
   const instruments = useLiveQuery(() => db.instruments.toArray()) || [];
   const baseCurrencyObj = useLiveQuery(() => db.app_config.get('baseCurrency'));
   const lotCurrencyObj = useLiveQuery(() => db.app_config.get('lotCurrency'));
@@ -42,6 +45,8 @@ export default function DebtFormSheet({
 
   // Form state
   const [description, setDescription] = useState('');
+  const [group, setGroup] = useState({});
+  const topic = group.topic || '';
   const [type, setType] = useState('PAGAR');
   const [amount, setAmount] = useState('');
   const [currency, setCurrency] = useState('');
@@ -69,6 +74,15 @@ export default function DebtFormSheet({
   const [saving, setSaving] = useState(false);
 
   const isEdit = !!debt;
+  const isOriginLinked = Boolean(
+    isEdit && (
+      debt?.hasExpenseOrigins
+      || debt?.generatedFromIncomeRemainder
+      || debt?.generatedFromThirdPartyExpense
+      || debt?.generatedFromReceipt
+      || (Array.isArray(debt?.origins) && debt.origins.length > 0)
+    )
+  );
 
   // Reset form on open/close
   useEffect(() => {
@@ -76,6 +90,7 @@ export default function DebtFormSheet({
 
     if (debt) {
       setDescription(debt.description || '');
+      setGroup({ topic: debt.topic?.trim() || '' });
       setType(debt.type || 'PAGAR');
       setAmount(debt.totalAmount?.toString() || debt.amount?.toString() || '');
       setCurrency(debt.currency || baseCurrency);
@@ -104,6 +119,7 @@ export default function DebtFormSheet({
       }
     } else {
       setDescription('');
+      setGroup({});
       setType('PAGAR');
       setAmount('');
       setCurrency(baseCurrency);
@@ -264,26 +280,45 @@ export default function DebtFormSheet({
           }
         }
 
+        await assignGroupMembers(db, resolvedThirdPartyId, group);
         if (isEdit) {
           const current = await db.debts.get(debt.id);
-          if (current?.hasExpenseOrigins) throw new Error('Modifica el importe desde los gastos vinculados.');
-          if (current?.generatedFromIncomeRemainder) throw new Error('Corrige el saldo a favor desde el ingreso que lo originó.');
-          if (current?.generatedFromThirdPartyExpense) throw new Error('Edita la deuda desde su gasto o ticket.');
-          // Update existing debt
-          await db.debts.update(debt.id, {
-            description: description.trim(),
-            type,
-            totalAmount: parsedAmount,
-            amount: parsedAmount,
-            currency,
-            dueDate: dueDate ? new Date(dueDate + 'T12:00:00') : null,
-            thirdPartyId: resolvedThirdPartyId,
-            createdAt: createdAtDate ? new Date(createdAtDate + 'T12:00:00') : new Date(),
-          });
+          const hasLinkedOriginApps = (await db.transaction_applications
+            .where('[targetType+targetId]').equals(['DEBT', debt.id])
+            .filter(app => app.kind === APPLICATION_KINDS.DEBT_ORIGIN)
+            .count()) > 0;
+          const lockFinancialFields = Boolean(
+            current?.hasExpenseOrigins
+            || current?.generatedFromIncomeRemainder
+            || current?.generatedFromThirdPartyExpense
+            || current?.generatedFromReceipt
+            || hasLinkedOriginApps
+          );
+          if (lockFinancialFields) {
+            await db.debts.update(debt.id, {
+              description: description.trim(),
+              topic: topic.trim() || null,
+              dueDate: dueDate ? new Date(dueDate + 'T12:00:00') : null,
+            });
+          } else {
+            // Update existing debt
+            await db.debts.update(debt.id, {
+              description: description.trim(),
+              topic: topic.trim() || null,
+              type,
+              totalAmount: parsedAmount,
+              amount: parsedAmount,
+              currency,
+              dueDate: dueDate ? new Date(dueDate + 'T12:00:00') : null,
+              thirdPartyId: resolvedThirdPartyId,
+              createdAt: createdAtDate ? new Date(createdAtDate + 'T12:00:00') : new Date(),
+            });
+          }
         } else {
           // Create new debt
           const debtData = {
             description: description.trim(),
+            topic: topic.trim() || null,
             type,
             totalAmount: parsedAmount,
             amount: parsedAmount,
@@ -460,22 +495,29 @@ export default function DebtFormSheet({
   return (
     <FormSheet title={isEdit ? 'Editar Deuda' : 'Nueva Deuda'} onClose={onClose}>
       <form onSubmit={handleSubmit} className="space-y-4" id="debt-form">
+        {isOriginLinked && (
+          <p className="border-l-2 border-[#647C78] pl-3 text-[11px] text-noria-muted">
+            Esta deuda proviene de transacciones vinculadas. Puedes editar nombre, tema/grupo y vencimiento; monto, moneda, tipo y tercero se gestionan desde sus movimientos.
+          </p>
+        )}
+
         <FormField label="Descripción" htmlFor="debt-description">
           <TextInput
             id="debt-description"
             value={description}
             onChange={e => setDescription(e.target.value)}
-            placeholder="Ej. iPhone Cashea, Préstamo a María"
+            placeholder="Ej. Tomografía mami, Préstamo a María"
             required
             autoFocus={!isEdit}
           />
         </FormField>
 
+
         <SegmentedChoice
           label="Tipo"
           value={type}
-          onChange={setType}
-          options={typeOptions}
+          onChange={val => { if (!isOriginLinked) setType(val); }}
+          options={typeOptions.map(opt => ({ ...opt, disabled: isOriginLinked }))}
         />
 
         <div className="grid grid-cols-2 gap-4">
@@ -487,11 +529,12 @@ export default function DebtFormSheet({
               value={amount}
               onChange={e => setAmount(e.target.value)}
               placeholder="0.00"
+              disabled={isOriginLinked}
               required
             />
           </FormField>
           <FormField label="Moneda" htmlFor="debt-currency">
-            <SelectInput id="debt-currency" value={currency} onChange={e => setCurrency(e.target.value)}>
+            <SelectInput id="debt-currency" value={currency} onChange={e => setCurrency(e.target.value)} disabled={isOriginLinked}>
               {activeCurrencies.map(c => (
                 <option key={c.code} value={c.code}>{c.code} — {c.name}</option>
               ))}
@@ -505,16 +548,18 @@ export default function DebtFormSheet({
             <TextInput
               id="debt-third-party"
               value={thirdPartyInput}
+              disabled={isOriginLinked}
               onChange={e => {
                 setThirdPartyInput(e.target.value);
+                setGroup({});
                 setSelectedThirdPartyId('');
                 setShowThirdPartySuggestions(true);
               }}
-              onFocus={() => setShowThirdPartySuggestions(true)}
+              onFocus={() => { if (!isOriginLinked) setShowThirdPartySuggestions(true); }}
               onBlur={() => setTimeout(() => setShowThirdPartySuggestions(false), 200)}
               placeholder="Ej. María, Cashea, Carlos"
             />
-            {showThirdPartySuggestions && thirdPartyInput.trim() && filteredThirdParties.length > 0 && (
+            {!isOriginLinked && showThirdPartySuggestions && thirdPartyInput.trim() && filteredThirdParties.length > 0 && (
               <div className="absolute left-0 right-0 top-full z-30 max-h-32 overflow-y-auto border border-[#1A1A1A] bg-[#F5F2ED]">
                 {filteredThirdParties.map(tp => (
                   <button
@@ -524,6 +569,7 @@ export default function DebtFormSheet({
                     onMouseDown={(e) => {
                       e.preventDefault();
                       setThirdPartyInput(tp.name);
+                      if (String(tp.id) !== selectedThirdPartyId) setGroup({});
                       setSelectedThirdPartyId(tp.id.toString());
                       setShowThirdPartySuggestions(false);
                     }}
@@ -533,7 +579,7 @@ export default function DebtFormSheet({
                 ))}
               </div>
             )}
-            {thirdPartyInput.trim() && !exactMatch && (
+            {!isOriginLinked && thirdPartyInput.trim() && !exactMatch && (
               <p className="mt-1 font-mono text-[9px] uppercase tracking-[0.08em] text-noria-muted">
                 Se creará como nuevo tercero
               </p>
@@ -541,14 +587,15 @@ export default function DebtFormSheet({
           </div>
         </FormField>
 
-
-
+        <DebtGroupField debts={allDebts} personId={selectedThirdPartyId || exactMatch?.id}
+          excludeId={debt?.id} value={group} onChange={setGroup} />
         <div className="grid grid-cols-2 gap-4">
           <FormField label="Fecha de Registro" htmlFor="debt-created-at">
             <DateInput
               id="debt-created-at"
               value={createdAtDate}
               onChange={e => setCreatedAtDate(e.target.value)}
+              disabled={isOriginLinked}
               required
             />
           </FormField>

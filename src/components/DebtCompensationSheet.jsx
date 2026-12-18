@@ -5,13 +5,15 @@ import {
   FormActions,
   FormField,
   FormSheet,
+  NoriaCheckbox,
   NumberInput,
   SelectInput,
   TextInput
 } from './FormSystem.jsx';
 import CurrencyAmount from './CurrencyAmount.jsx';
-import { compensateDebts } from '../db/debtCompensation.js';
+import { compensateDebts, compensateMultipleDebts, planMultiDebtCompensation } from '../db/debtCompensation.js';
 import { convertAmountToBase, getParityUnitsPerBase } from '../utils/currency.js';
+import { getCurrencyDecimals } from '../utils/moneyAllocation.js';
 import { ArrowLeftRight, Check, Sparkles } from 'lucide-react';
 
 export default function DebtCompensationSheet({
@@ -23,9 +25,16 @@ export default function DebtCompensationSheet({
   payableDebts = [],
   initialReceivableId = null,
   initialPayableId = null,
+  initialCurrency = null,
+  groupIds = null,
   dbCurrencies = [],
   baseCurrency = '',
 }) {
+  const [mode, setMode] = useState('MULTI'); // 'MULTI' | 'SINGLE'
+  const [multiCurrency, setMultiCurrency] = useState('');
+  const [selectedRecIds, setSelectedRecIds] = useState([]);
+  const [selectedPayIds, setSelectedPayIds] = useState([]);
+  const [multiAmount, setMultiAmount] = useState('');
   const [selectedReceivableId, setSelectedReceivableId] = useState('');
   const [selectedPayableId, setSelectedPayableId] = useState('');
   const [amount, setAmount] = useState(''); // Amount in receivable debt's currency
@@ -36,7 +45,29 @@ export default function DebtCompensationSheet({
   const [error, setError] = useState('');
   const [saving, setSaving] = useState(false);
 
-  // Selected debt objects
+  const sharedCurrencies = useMemo(() => {
+    const paySet = new Set(payableDebts.map(d => d.currency).filter(Boolean));
+    return [...new Set(receivableDebts.map(d => d.currency).filter(c => c && paySet.has(c)))];
+  }, [receivableDebts, payableDebts]);
+
+  const multiRecDebts = useMemo(
+    () => receivableDebts.filter(d => d.currency === multiCurrency),
+    [receivableDebts, multiCurrency]
+  );
+  const multiPayDebts = useMemo(
+    () => payableDebts.filter(d => d.currency === multiCurrency),
+    [payableDebts, multiCurrency]
+  );
+  const multiDecimals = getCurrencyDecimals(multiCurrency, dbCurrencies);
+
+  const multiPlan = useMemo(() => planMultiDebtCompensation({
+    receivableDebts: multiRecDebts.filter(d => selectedRecIds.includes(d.id)),
+    payableDebts: multiPayDebts.filter(d => selectedPayIds.includes(d.id)),
+    amount: multiAmount,
+    decimals: multiDecimals,
+  }), [multiRecDebts, multiPayDebts, selectedRecIds, selectedPayIds, multiAmount, multiDecimals]);
+
+  // Selected debt objects (SINGLE mode)
   const receivableDebt = useMemo(() => (
     receivableDebts.find(d => d.id.toString() === selectedReceivableId?.toString()) || null
   ), [receivableDebts, selectedReceivableId]);
@@ -47,9 +78,38 @@ export default function DebtCompensationSheet({
 
   const isMultiCurrency = receivableDebt && payableDebt && receivableDebt.currency !== payableDebt.currency;
 
+  const initMultiCurrency = (curr) => {
+    const selected = d => d.currency === curr && (!groupIds || groupIds.includes(d.id));
+    const recs = receivableDebts.filter(selected);
+    const pays = payableDebts.filter(selected);
+    const decimals = getCurrencyDecimals(curr, dbCurrencies);
+    const plan = planMultiDebtCompensation({ receivableDebts: recs, payableDebts: pays, decimals });
+    setMultiCurrency(curr);
+    setSelectedRecIds(recs.map(d => d.id));
+    setSelectedPayIds(pays.map(d => d.id));
+    setMultiAmount(plan.maxCompensable > 0 ? plan.maxCompensable.toFixed(decimals) : '');
+  };
+
   // Initialize or reset when opened
   useEffect(() => {
     if (!isOpen) return;
+
+    const defaultCurr = (initialCurrency && sharedCurrencies.includes(initialCurrency))
+      ? initialCurrency
+      : (sharedCurrencies[0] || '');
+    const preferMulti = Boolean(
+      defaultCurr
+      && (initialCurrency || receivableDebts.length > 1 || payableDebts.length > 1 || (!initialReceivableId && !initialPayableId))
+    );
+    setMode(preferMulti ? 'MULTI' : 'SINGLE');
+    if (defaultCurr) {
+      initMultiCurrency(defaultCurr);
+    } else {
+      setMultiCurrency('');
+      setSelectedRecIds([]);
+      setSelectedPayIds([]);
+      setMultiAmount('');
+    }
 
     const defaultRecId = initialReceivableId != null
       ? initialReceivableId.toString()
@@ -97,9 +157,24 @@ export default function DebtCompensationSheet({
       setPayableAmount('');
       setExchangeRate('1');
     }
-  }, [isOpen, initialReceivableId, initialPayableId, receivableDebts, payableDebts, baseCurrency, dbCurrencies]);
+  }, [isOpen, groupIds, initialReceivableId, initialPayableId, initialCurrency, receivableDebts, payableDebts, baseCurrency, dbCurrencies]);
 
   if (!isOpen) return null;
+
+  const toggleMultiId = (list, setList, id, otherSide) => {
+    const next = list.includes(id) ? list.filter(item => item !== id) : [...list, id];
+    setList(next);
+    const nextPlan = planMultiDebtCompensation({
+      receivableDebts: otherSide === 'PAY'
+        ? multiRecDebts.filter(d => next.includes(d.id))
+        : multiRecDebts.filter(d => selectedRecIds.includes(d.id)),
+      payableDebts: otherSide === 'REC'
+        ? multiPayDebts.filter(d => next.includes(d.id))
+        : multiPayDebts.filter(d => selectedPayIds.includes(d.id)),
+      decimals: multiDecimals,
+    });
+    setMultiAmount(nextPlan.maxCompensable > 0 ? nextPlan.maxCompensable.toFixed(multiDecimals) : '');
+  };
 
   // Handle changes in amount (receivable currency)
   const handleAmountChange = (val) => {
@@ -165,6 +240,40 @@ export default function DebtCompensationSheet({
     e.preventDefault();
     setError('');
 
+    if (mode === 'MULTI') {
+      if (selectedRecIds.length === 0 || selectedPayIds.length === 0) {
+        setError('Selecciona al menos una deuda por cobrar y una por pagar.');
+        return;
+      }
+      const parsedMulti = parseFloat(multiAmount) || 0;
+      if (parsedMulti <= 0) {
+        setError(`El monto a compensar en ${multiCurrency} debe ser mayor a cero.`);
+        return;
+      }
+      if (parsedMulti > multiPlan.maxCompensable + 0.001) {
+        setError(`El monto excede el máximo compensable (${multiPlan.maxCompensable.toFixed(multiDecimals)} ${multiCurrency}).`);
+        return;
+      }
+      setSaving(true);
+      try {
+        await compensateMultipleDebts(db, {
+          thirdPartyId: thirdParty?.id,
+          receivableDebtIds: selectedRecIds,
+          payableDebtIds: selectedPayIds,
+          amount: parsedMulti,
+          note: note.trim(),
+          date,
+        });
+        onSaved?.();
+        onClose();
+      } catch (err) {
+        setError(err.message || 'Error al procesar la compensación múltiple.');
+      } finally {
+        setSaving(false);
+      }
+      return;
+    }
+
     if (!receivableDebt || !payableDebt) {
       setError('Debes seleccionar una deuda por cobrar y una por pagar.');
       return;
@@ -212,7 +321,7 @@ export default function DebtCompensationSheet({
     <FormSheet
       isOpen={isOpen}
       onClose={onClose}
-      title={`Compensar Deudas · ${thirdParty?.name || 'Tercero'}`}
+      title={`${groupIds ? 'Cruzar grupo' : 'Cruzar deudas'} · ${thirdParty?.name || 'Tercero'}`}
     >
       <form onSubmit={handleSubmit} className="space-y-4">
         {error && (
@@ -221,6 +330,167 @@ export default function DebtCompensationSheet({
           </div>
         )}
 
+        {!groupIds && sharedCurrencies.length > 0 && (
+          <div className="grid grid-cols-2 border border-[#1A1A1A] font-mono text-[10px] font-[700] uppercase tracking-[0.08em]">
+            <button
+              type="button"
+              onClick={() => { setMode('MULTI'); if (!multiCurrency && sharedCurrencies[0]) initMultiCurrency(sharedCurrencies[0]); }}
+              className={`py-2 px-2 transition-colors ${mode === 'MULTI' ? 'bg-[#1A1A1A] text-[#F5F2ED]' : 'text-noria-text hover:bg-noria-text/5'}`}
+            >
+              Cruzar múltiples
+            </button>
+            <button
+              type="button"
+              onClick={() => setMode('SINGLE')}
+              className={`py-2 px-2 border-l border-[#1A1A1A] transition-colors ${mode === 'SINGLE' ? 'bg-[#1A1A1A] text-[#F5F2ED]' : 'text-noria-text hover:bg-noria-text/5'}`}
+            >
+              1 a 1 / Multimoneda
+            </button>
+          </div>
+        )}
+
+        {mode === 'MULTI' && multiCurrency ? (
+          <div className="space-y-4">
+            {sharedCurrencies.length > 1 && (
+              <FormField label="Moneda a cruzar" htmlFor="comp-multi-currency">
+                <SelectInput
+                  id="comp-multi-currency"
+                  value={multiCurrency}
+                  onChange={e => initMultiCurrency(e.target.value)}
+                >
+                  {sharedCurrencies.map(curr => (
+                    <option key={curr} value={curr}>{curr}</option>
+                  ))}
+                </SelectInput>
+              </FormField>
+            )}
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div className="border border-[#1A1A1A]/25 p-3 space-y-2">
+                <div className="flex items-center justify-between font-mono text-[9px] uppercase tracking-[0.08em]">
+                  <span className="font-[700] text-[#4F8F58]">Por cobrar ({selectedRecIds.length}/{multiRecDebts.length})</span>
+                  <CurrencyAmount amount={multiPlan.totalReceivable} currencyCode={multiCurrency} className="font-[700]" style={{ color: '#4F8F58' }} />
+                </div>
+                <div className="space-y-1.5 max-h-40 overflow-y-auto">
+                  {multiRecDebts.map(d => {
+                    const checked = selectedRecIds.includes(d.id);
+                    return (
+                      <label key={d.id} className="flex items-center gap-2 py-1 text-[11px] font-mono cursor-pointer">
+                        <NoriaCheckbox
+                          checked={checked}
+                          onChange={() => toggleMultiId(selectedRecIds, setSelectedRecIds, d.id, 'PAY')}
+                        />
+                        <span className="flex-1 min-w-0 truncate">{groupIds && !groupIds.includes(d.id) && 'Externa · '}{d.description}</span>
+                        <CurrencyAmount amount={d.remaining} currencyCode={d.currency} className="shrink-0 font-[600]" />
+                      </label>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div className="border border-[#1A1A1A]/25 p-3 space-y-2">
+                <div className="flex items-center justify-between font-mono text-[9px] uppercase tracking-[0.08em]">
+                  <span className="font-[700] text-[#9F2F2D]">Por pagar ({selectedPayIds.length}/{multiPayDebts.length})</span>
+                  <CurrencyAmount amount={multiPlan.totalPayable} currencyCode={multiCurrency} className="font-[700]" style={{ color: '#9F2F2D' }} />
+                </div>
+                <div className="space-y-1.5 max-h-40 overflow-y-auto">
+                  {multiPayDebts.map(d => {
+                    const checked = selectedPayIds.includes(d.id);
+                    return (
+                      <label key={d.id} className="flex items-center gap-2 py-1 text-[11px] font-mono cursor-pointer">
+                        <NoriaCheckbox
+                          checked={checked}
+                          onChange={() => toggleMultiId(selectedPayIds, setSelectedPayIds, d.id, 'REC')}
+                        />
+                        <span className="flex-1 min-w-0 truncate">{groupIds && !groupIds.includes(d.id) && 'Externa · '}{d.description}</span>
+                        <CurrencyAmount amount={d.remaining} currencyCode={d.currency} className="shrink-0 font-[600]" />
+                      </label>
+                    );
+                  })}
+                </div>
+              </div>
+            </div>
+
+            <div className="border border-[#1A1A1A]/20 p-3 space-y-2 bg-[#1A1A1A]/[0.02]">
+              <div className="flex items-center justify-between">
+                <span className="font-mono text-[10px] font-[700] uppercase tracking-[0.1em] text-noria-muted">
+                  Saldo a cruzar ({multiCurrency})
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setMultiAmount(multiPlan.maxCompensable > 0 ? multiPlan.maxCompensable.toFixed(multiDecimals) : '')}
+                  className="flex items-center gap-1 font-mono text-[10px] uppercase font-bold text-[#647C78] hover:underline"
+                >
+                  <Sparkles size={12} /> Máximo posible
+                </button>
+              </div>
+              {groupIds && !multiPlan.maxCompensable && (
+                <p className="text-xs" aria-live="polite">Elige una deuda en sentido contrario para cruzar el grupo.</p>
+              )}
+              <label htmlFor="comp-multi-amount" className="sr-only">Saldo a cruzar</label>
+              <NumberInput
+                id="comp-multi-amount"
+                value={multiAmount}
+                onChange={e => setMultiAmount(e.target.value)}
+                min={1 / 10 ** multiDecimals}
+                step={1 / 10 ** multiDecimals}
+                required
+              />
+              <p className="font-mono text-[9px] text-noria-muted">
+                Se aplica en orden FIFO (deudas más antiguas primero). Máx: {multiPlan.maxCompensable.toFixed(multiDecimals)} {multiCurrency}
+              </p>
+            </div>
+
+            {multiPlan.totalAmount > 0 && (
+              <div className="border border-[#647C78]/40 bg-[#647C78]/5 p-3 space-y-2 font-mono text-[10px]">
+                <p className="font-[700] uppercase tracking-[0.08em] text-[#647C78]">
+                  Resumen del saldo cruzado ({multiPlan.receivableAllocations.length} cobrar ↔ {multiPlan.payableAllocations.length} pagar):
+                </p>
+                <div className="space-y-1 text-noria-text">
+                  {multiPlan.receivableAllocations.map(row => (
+                    <div key={`rec-${row.debtId}`} className="flex justify-between gap-2">
+                      <span className="truncate text-[#4F8F58]">Cobrar · {row.description}</span>
+                      <span className="shrink-0">
+                        <CurrencyAmount amount={row.remainingBefore} currencyCode={multiCurrency} /> → <CurrencyAmount amount={row.remainingAfter} currencyCode={multiCurrency} />
+                        {row.willSettle ? ' (SALDADA)' : ''}
+                      </span>
+                    </div>
+                  ))}
+                  {multiPlan.payableAllocations.map(row => (
+                    <div key={`pay-${row.debtId}`} className="flex justify-between gap-2">
+                      <span className="truncate text-[#9F2F2D]">Pagar · {row.description}</span>
+                      <span className="shrink-0">
+                        <CurrencyAmount amount={row.remainingBefore} currencyCode={multiCurrency} /> → <CurrencyAmount amount={row.remainingAfter} currencyCode={multiCurrency} />
+                        {row.willSettle ? ' (SALDADA)' : ''}
+                      </span>
+                    </div>
+                  ))}
+                  <div className="flex justify-between pt-1.5 border-t border-[#647C78]/20 font-[700]">
+                    <span>Balance neto resultante:</span>
+                    <span>
+                      {multiPlan.remainingReceivableTotal > 0 ? (
+                        <span style={{ color: '#4F8F58' }}>
+                          <CurrencyAmount amount={multiPlan.remainingReceivableTotal} currencyCode={multiCurrency} /> a tu favor
+                        </span>
+                      ) : multiPlan.remainingPayableTotal > 0 ? (
+                        <span style={{ color: '#9F2F2D' }}>
+                          <CurrencyAmount amount={multiPlan.remainingPayableTotal} currencyCode={multiCurrency} /> a favor de {thirdParty?.name || 'tercero'}
+                        </span>
+                      ) : (
+                        <span style={{ color: '#4F8F58' }}>0.00 {multiCurrency} (Todo saldado)</span>
+                      )}
+                    </span>
+                  </div>
+                  <div className="flex justify-between text-noria-muted">
+                    <span>Impacto en cuentas bancarias / caja:</span>
+                    <span className="font-bold text-[#4F8F58]">$0.00 (Sin movimiento de fondos)</span>
+                  </div>
+                </div>
+              </div>
+            )}
+          </div>
+        ) : (
+        <>
         {/* 1. Selector Deuda Por Cobrar */}
         <FormField label="Deuda por cobrar (a saldar / reducir)" htmlFor="comp-rec-debt">
           <SelectInput
@@ -354,6 +624,8 @@ export default function DebtCompensationSheet({
             </div>
           </div>
         )}
+        </>
+        )}
 
         {/* 5. Fecha y Nota opcional */}
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -376,8 +648,8 @@ export default function DebtCompensationSheet({
         </div>
 
         <FormActions
-          primaryLabel={saving ? 'Procesando…' : 'Confirmar Compensación'}
-          primaryDisabled={saving}
+          primaryLabel={saving ? 'Procesando…' : 'Confirmar cruce'}
+          primaryDisabled={saving || Boolean(groupIds && !multiPlan.maxCompensable)}
         />
       </form>
     </FormSheet>
