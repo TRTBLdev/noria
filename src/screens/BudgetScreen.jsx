@@ -17,7 +17,7 @@ import { addAnchorTemplateWithCurrentInstances, syncAnchorTemplateCurrentInstanc
 import { getPersonalExpensePortion, getBudgetIncomePortion } from '../db/transactionApplications.js';
 import { addSavingsContributionInTransaction, syncSavingsContributionPeriods } from '../db/savingsContributions.js';
 import { getCurrentGoalPeriod, syncSpendingGoalPeriods } from '../db/spendingGoals.js';
-import { Plus, Pencil, Archive, ArchiveRestore, Trash2, Check, ChevronDown, ChevronUp, MoreHorizontal } from 'lucide-react';
+import { Plus, Pencil, Archive, ArchiveRestore, Trash2, Check, ChevronDown, ChevronUp, MoreHorizontal, History, LineChart } from 'lucide-react';
 
 const GOAL_PERIOD_STATUS_LABELS = {
   ACTIVE: 'Activo',
@@ -1160,6 +1160,23 @@ export default function BudgetScreen() {
           </div>
         </section>
 
+        <div className="grid grid-cols-2 gap-3 mb-1">
+          {[
+            { label: 'Historial', icon: History, path: '/transactions' },
+            { label: 'Análisis', icon: LineChart, path: '/budget/full' },
+          ].map(({ label, icon: Icon, path }) => (
+            <button
+              key={path}
+              type="button"
+              onClick={() => navigate(path)}
+              className="flex min-h-11 items-center justify-center gap-2 border border-[#1A1A1A] font-mono text-[11px] font-bold uppercase tracking-[0.12em] text-noria-text transition-colors hover:bg-black/5 active:bg-black/10 focus-visible:outline-offset-2"
+            >
+              <Icon size={17} strokeWidth={1.8} aria-hidden="true" />
+              {label}
+            </button>
+          ))}
+        </div>
+
         {/* Calendario de pagos */}
         <section className="py-0" id="projections-section">
           <div className="flex items-center justify-between py-3.5 border-b border-[#1A1A1A]">
@@ -1470,24 +1487,6 @@ export default function BudgetScreen() {
           )}
         </section>
 
-        <div className="font-mono text-[10px] font-[700] uppercase tracking-[0.12em] mt-6 mb-4 bg-transparent space-y-2">
-          <button
-            type="button"
-            onClick={() => navigate('/budget/full')}
-            className="w-full py-2 flex justify-between items-center hover:bg-black/5 transition-colors focus:outline-none text-left"
-          >
-            <span>{">>> Análisis Anual & Cashflow"}</span>
-            <span className="text-noria-muted">[ANÁLISIS]</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => navigate('/transactions')}
-            className="w-full py-2 flex justify-between items-center hover:bg-black/5 transition-colors focus:outline-none text-left"
-          >
-            <span>{">>> Ver Historial Transacciones"}</span>
-            <span className="text-noria-muted">[HISTORIAL]</span>
-          </button>
-        </div>
       </div>
 
       {payingGeneralAnchor && (

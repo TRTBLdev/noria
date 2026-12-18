@@ -1,4 +1,4 @@
-import React, { useEffect, useState, useMemo } from 'react';
+import React, { useEffect, useState, useMemo, useRef } from 'react';
 import { db } from '../db/db.js';
 import {
   DateInput,
@@ -15,6 +15,24 @@ import { compensateDebts, compensateMultipleDebts, planMultiDebtCompensation } f
 import { convertAmountToBase, getParityUnitsPerBase } from '../utils/currency.js';
 import { getCurrencyDecimals } from '../utils/moneyAllocation.js';
 import { ArrowLeftRight, Check, Sparkles } from 'lucide-react';
+
+function DebtChoice({ debt, groupIds, checked, onChange }) {
+  const outsideGroup = groupIds && !groupIds.includes(debt.id);
+  return (
+    <label className="flex cursor-pointer items-start gap-3 py-2 text-sm">
+      <NoriaCheckbox checked={checked} onChange={onChange} />
+      <span className="min-w-0 flex-1 [overflow-wrap:anywhere]">
+        <span className="block font-medium">{debt.description || `Deuda #${debt.id}`}</span>
+        <span className="mt-0.5 flex flex-wrap items-baseline gap-x-2">
+          <span className="text-xs text-noria-muted">
+            {outsideGroup ? (debt.topic ? `Otro grupo · ${debt.topic}` : 'Fuera del grupo') : debt.topic}
+          </span>
+          <CurrencyAmount amount={debt.remaining} currencyCode={debt.currency} className="ml-auto font-semibold tabular-nums" />
+        </span>
+      </span>
+    </label>
+  );
+}
 
 export default function DebtCompensationSheet({
   isOpen,
@@ -35,6 +53,8 @@ export default function DebtCompensationSheet({
   const [selectedRecIds, setSelectedRecIds] = useState([]);
   const [selectedPayIds, setSelectedPayIds] = useState([]);
   const [multiAmount, setMultiAmount] = useState('');
+  const receivableSection = useRef(null);
+  const payableSection = useRef(null);
   const [selectedReceivableId, setSelectedReceivableId] = useState('');
   const [selectedPayableId, setSelectedPayableId] = useState('');
   const [amount, setAmount] = useState(''); // Amount in receivable debt's currency
@@ -160,6 +180,25 @@ export default function DebtCompensationSheet({
   }, [isOpen, groupIds, initialReceivableId, initialPayableId, initialCurrency, receivableDebts, payableDebts, baseCurrency, dbCurrencies]);
 
   if (!isOpen) return null;
+
+  const needsSelection = groupIds && !multiPlan.maxCompensable;
+  const missingSection = !multiPlan.totalReceivable ? receivableSection : payableSection;
+  const sectionClass = section => [
+    'border border-[#1A1A1A]/25 p-3 space-y-2',
+    needsSelection && section === missingSection
+      ? 'focus-within:outline focus-within:outline-2 focus-within:outline-[#647C78]'
+      : '',
+  ].join(' ');
+
+  const applyMaximum = () => {
+    if (needsSelection) {
+      const checkbox = missingSection.current.querySelector('input[type="checkbox"]');
+      checkbox?.focus({ preventScroll: true });
+      checkbox?.scrollIntoView({ block: 'center' });
+      return;
+    }
+    setMultiAmount(multiPlan.maxCompensable > 0 ? multiPlan.maxCompensable.toFixed(multiDecimals) : '');
+  };
 
   const toggleMultiId = (list, setList, id, otherSide) => {
     const next = list.includes(id) ? list.filter(item => item !== id) : [...list, id];
@@ -365,48 +404,40 @@ export default function DebtCompensationSheet({
               </FormField>
             )}
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              <div className="border border-[#1A1A1A]/25 p-3 space-y-2">
-                <div className="flex items-center justify-between font-mono text-[9px] uppercase tracking-[0.08em]">
+            <div className="space-y-3">
+              <div ref={receivableSection} className={sectionClass(receivableSection)}>
+                <div className="flex flex-wrap items-center justify-between gap-x-2 text-sm">
                   <span className="font-[700] text-[#4F8F58]">Por cobrar ({selectedRecIds.length}/{multiRecDebts.length})</span>
                   <CurrencyAmount amount={multiPlan.totalReceivable} currencyCode={multiCurrency} className="font-[700]" style={{ color: '#4F8F58' }} />
                 </div>
-                <div className="space-y-1.5 max-h-40 overflow-y-auto">
-                  {multiRecDebts.map(d => {
-                    const checked = selectedRecIds.includes(d.id);
-                    return (
-                      <label key={d.id} className="flex items-center gap-2 py-1 text-[11px] font-mono cursor-pointer">
-                        <NoriaCheckbox
-                          checked={checked}
-                          onChange={() => toggleMultiId(selectedRecIds, setSelectedRecIds, d.id, 'PAY')}
-                        />
-                        <span className="flex-1 min-w-0 truncate">{groupIds && !groupIds.includes(d.id) && 'Externa · '}{d.description}</span>
-                        <CurrencyAmount amount={d.remaining} currencyCode={d.currency} className="shrink-0 font-[600]" />
-                      </label>
-                    );
-                  })}
+                <div className="max-h-56 divide-y divide-[#1A1A1A]/15 overflow-y-auto">
+                  {multiRecDebts.map(d => (
+                    <DebtChoice
+                      key={d.id}
+                      debt={d}
+                      groupIds={groupIds}
+                      checked={selectedRecIds.includes(d.id)}
+                      onChange={() => toggleMultiId(selectedRecIds, setSelectedRecIds, d.id, 'PAY')}
+                    />
+                  ))}
                 </div>
               </div>
 
-              <div className="border border-[#1A1A1A]/25 p-3 space-y-2">
-                <div className="flex items-center justify-between font-mono text-[9px] uppercase tracking-[0.08em]">
+              <div ref={payableSection} className={sectionClass(payableSection)}>
+                <div className="flex flex-wrap items-center justify-between gap-x-2 text-sm">
                   <span className="font-[700] text-[#9F2F2D]">Por pagar ({selectedPayIds.length}/{multiPayDebts.length})</span>
                   <CurrencyAmount amount={multiPlan.totalPayable} currencyCode={multiCurrency} className="font-[700]" style={{ color: '#9F2F2D' }} />
                 </div>
-                <div className="space-y-1.5 max-h-40 overflow-y-auto">
-                  {multiPayDebts.map(d => {
-                    const checked = selectedPayIds.includes(d.id);
-                    return (
-                      <label key={d.id} className="flex items-center gap-2 py-1 text-[11px] font-mono cursor-pointer">
-                        <NoriaCheckbox
-                          checked={checked}
-                          onChange={() => toggleMultiId(selectedPayIds, setSelectedPayIds, d.id, 'REC')}
-                        />
-                        <span className="flex-1 min-w-0 truncate">{groupIds && !groupIds.includes(d.id) && 'Externa · '}{d.description}</span>
-                        <CurrencyAmount amount={d.remaining} currencyCode={d.currency} className="shrink-0 font-[600]" />
-                      </label>
-                    );
-                  })}
+                <div className="max-h-56 divide-y divide-[#1A1A1A]/15 overflow-y-auto">
+                  {multiPayDebts.map(d => (
+                    <DebtChoice
+                      key={d.id}
+                      debt={d}
+                      groupIds={groupIds}
+                      checked={selectedPayIds.includes(d.id)}
+                      onChange={() => toggleMultiId(selectedPayIds, setSelectedPayIds, d.id, 'REC')}
+                    />
+                  ))}
                 </div>
               </div>
             </div>
@@ -418,14 +449,17 @@ export default function DebtCompensationSheet({
                 </span>
                 <button
                   type="button"
-                  onClick={() => setMultiAmount(multiPlan.maxCompensable > 0 ? multiPlan.maxCompensable.toFixed(multiDecimals) : '')}
+                  onClick={applyMaximum}
+                  aria-describedby={needsSelection ? 'comp-selection-hint' : undefined}
                   className="flex items-center gap-1 font-mono text-[10px] uppercase font-bold text-[#647C78] hover:underline"
                 >
                   <Sparkles size={12} /> Máximo posible
                 </button>
               </div>
-              {groupIds && !multiPlan.maxCompensable && (
-                <p className="text-xs" aria-live="polite">Elige una deuda en sentido contrario para cruzar el grupo.</p>
+              {needsSelection && (
+                <p id="comp-selection-hint" className="text-xs font-medium" role="status">
+                  Selecciona al menos una deuda en <strong>{missingSection === receivableSection ? 'Por cobrar' : 'Por pagar'}</strong> para calcular el máximo.
+                </p>
               )}
               <label htmlFor="comp-multi-amount" className="sr-only">Saldo a cruzar</label>
               <NumberInput
